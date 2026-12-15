@@ -1200,6 +1200,9 @@ impl App {
         let thumb_h = ((tile_w as f32 * cw * 9.0 / 16.0) / ch).round().max(2.0) as usize;
         let tile_h = thumb_h + 4;
         let vis_rows = (rows.saturating_sub(3) / tile_h).max(1);
+        // the rows below the full ones: one more row of tiles, cut off
+        let bottom = 2 + rows.saturating_sub(3);
+        let drawn_rows = if bottom.saturating_sub(2 + vis_rows * tile_h) >= 2 { vis_rows + 1 } else { vis_rows };
         self.grid_cols = ncols;
         let style = if self.transfer.is_some() { self.config.style } else { self.config.style.fallback() };
         let playing_id = self.playing.as_ref().map(|(v, _)| v.id.clone());
@@ -1226,9 +1229,9 @@ impl App {
             }
         }
         let first = t.scroll * ncols;
-        let shown: Vec<Video> = t.videos.iter().skip(first).take(ncols * vis_rows).cloned().collect();
+        let shown: Vec<Video> = t.videos.iter().skip(first).take(ncols * drawn_rows).cloned().collect();
         // the next screen too, so scrolling finds them ready
-        let ahead: Vec<String> = t.videos.iter().skip(first).take(ncols * vis_rows * 2).map(|v| v.id.clone()).collect();
+        let ahead: Vec<String> = t.videos.iter().skip(first).take(ncols * (vis_rows + drawn_rows)).map(|v| v.id.clone()).collect();
         let (selected, loading_more) = (t.selected, t.loading && !t.videos.is_empty());
         self.thumbs.want(ahead.iter().map(String::as_str), true);
         if let Some(t) = &mut self.tiles {
@@ -1237,7 +1240,8 @@ impl App {
         for (i, v) in shown.iter().enumerate() {
             let (x, y) = (x0 + (i % ncols) * (tile_w + gap), 2 + (i / ncols) * tile_h);
             self.visible.insert(v.id.clone());
-            self.hits.push((y as u16, (y + tile_h) as u16, x as u16, (x + tile_w) as u16, Hit::Video(first + i)));
+            self.hits.push((y as u16, (y + tile_h).min(bottom) as u16, x as u16, (x + tile_w) as u16, Hit::Video(first + i)));
+            let cut = y + tile_h > bottom;
             match self.thumbs.render(&v.id, style, tile_w as u16, thumb_h as u16, self.cell, self.config.scale) {
                 Some(r) => {
                     let (frame, fine) = (&r.0, r.1);
@@ -1245,15 +1249,17 @@ impl App {
                         let (lc, lr) = if fine { (tile_w as u16, thumb_h as u16) } else { (frame.cols, frame.layer_rows) };
                         // the same picture drawn the same way: one image in the terminal
                         let key = format!("{} {} {} {}x{} {lc}x{lr}", v.id, style.name(), self.config.scale, layer.width(), layer.height());
-                        tiles.place(out, &key, layer, x as u16, y as u16, lc, lr);
+                        let room = bottom.saturating_sub(y).min(usize::from(u16::MAX)) as u16;
+                        tiles.place(out, &key, layer, x as u16, y as u16, lc, lr, room);
                     }
-                    if !fine {
+                    if !fine && !cut {
                         frame.write_text(out, x as u16, y as u16);
                     }
                 }
-                None => {
+                None if y + thumb_h / 2 < bottom => {
                     let _ = write!(out, "\x1b[{};{}H{DIM}·\x1b[0m", y + thumb_h / 2 + 1, x + tile_w / 2 + 1);
                 }
+                None => {}
             }
             let is_sel = first + i == selected && focused;
             let bg = if is_sel { SELECT_BG } else { "" };
@@ -1269,8 +1275,14 @@ impl App {
             let mut lines = wrap(&v.title, tile_w.saturating_sub(2), 2);
             lines.resize(2, String::new());
             for (j, line) in lines.iter().enumerate() {
+                if ty + j > bottom {
+                    break;
+                }
                 let m = if j == 0 { mark.as_str() } else { " " };
                 let _ = write!(out, "\x1b[{};{}H{bg}{m}\x1b[0m{bg}{title_style}{}\x1b[0m", ty + j, x + 1, fit(line, tile_w.saturating_sub(1)));
+            }
+            if ty + 2 > bottom {
+                continue;
             }
             let sub = [v.channel.as_str(), v.duration.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · ");
             let _ = write!(out, "\x1b[{};{}H{bg} {DIM}{}\x1b[0m", ty + 2, x + 1, fit(&sub, tile_w.saturating_sub(1)));

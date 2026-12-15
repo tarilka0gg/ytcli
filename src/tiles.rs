@@ -51,13 +51,18 @@ impl Tiles {
 
     /// Show the picture `key` (`layer` when it is not in the terminal yet)
     /// over `cols` x `rows` cells at the 0-based cell (`col`, `row`), under
-    /// the text.
+    /// the text; only its top `shown` rows (cut off by the screen's bottom).
     #[allow(clippy::too_many_arguments)]
-    pub fn place(&mut self, out: &mut Vec<u8>, key: &str, layer: &RgbaImage, col: u16, row: u16, cols: u16, rows: u16) {
+    pub fn place(&mut self, out: &mut Vec<u8>, key: &str, layer: &RgbaImage, col: u16, row: u16, cols: u16, rows: u16, shown: u16) {
+        let shown = shown.min(rows);
+        let crop = if shown < rows { format!(",h={}", u32::from(shown) * layer.height() / u32::from(rows.max(1))) } else { String::new() };
+        let placement = |out: &mut Vec<u8>, id: u32| {
+            let _ = write!(out, "\x1b7\x1b[{};{}H\x1b_Ga=p,i={id},p={id},c={cols},r={shown}{crop},q=2,C=1,z=-1\x1b\\\x1b8", row + 1, col + 1);
+        };
         let id = match self.ids.get(key) {
             Some(&id) => {
                 // the terminal has it: a placement (it moves the old one)
-                let _ = write!(out, "\x1b7\x1b[{};{}H\x1b_Ga=p,i={id},p={id},c={cols},r={rows},q=2,C=1,z=-1\x1b\\\x1b8", row + 1, col + 1);
+                placement(out, id);
                 id
             }
             None => {
@@ -66,6 +71,9 @@ impl Tiles {
                 let mut k = Kitty::new(self.transfer, id);
                 if k.place(out, layer, col, row, cols, rows, true).is_err() {
                     return;
+                }
+                if !crop.is_empty() {
+                    placement(out, id);
                 }
                 self.uploads.push_back(k);
                 while self.uploads.len() > KEEP_UPLOADS {
@@ -144,15 +152,15 @@ mod tests {
         let img = RgbaImage::new(4, 2);
         let mut out = Vec::new();
         t.begin();
-        t.place(&mut out, "a", &img, 0, 0, 2, 1);
-        t.place(&mut out, "b", &img, 3, 0, 2, 1);
+        t.place(&mut out, "a", &img, 0, 0, 2, 1, 1);
+        t.place(&mut out, "b", &img, 3, 0, 2, 1, 1);
         t.end(&mut out);
         assert_eq!(count(&out, "a=T"), 2);
         out.clear();
         // scrolled: a moved, b gone, c new
         t.begin();
-        t.place(&mut out, "a", &img, 0, 5, 2, 1);
-        t.place(&mut out, "c", &img, 3, 5, 2, 1);
+        t.place(&mut out, "a", &img, 0, 5, 2, 1, 1);
+        t.place(&mut out, "c", &img, 3, 5, 2, 1, 1);
         t.end(&mut out);
         assert_eq!(count(&out, "a=T"), 1, "only c is sent");
         assert_eq!(count(&out, "a=p,i=1000"), 1, "a is placed again");
@@ -165,7 +173,7 @@ mod tests {
         t.forget(&mut out);
         assert_eq!(count(&out, "a=d,d=I,"), 3);
         t.begin();
-        t.place(&mut out, "a", &img, 0, 0, 2, 1);
+        t.place(&mut out, "a", &img, 0, 0, 2, 1, 1);
         t.end(&mut out);
         assert_eq!(count(&out, "a=T"), 1);
     }
@@ -177,7 +185,7 @@ mod tests {
         let mut out = Vec::new();
         for n in 0..KEEP_IMAGES + 5 {
             t.begin();
-            t.place(&mut out, &n.to_string(), &img, 0, 0, 1, 1);
+            t.place(&mut out, &n.to_string(), &img, 0, 0, 1, 1, 1);
             t.end(&mut out);
         }
         assert_eq!(t.ids.len(), KEEP_IMAGES);
