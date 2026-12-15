@@ -1484,6 +1484,7 @@ dependencies = [
 name = "ytcli"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "cpal",
  "image",
  "ringbuf",

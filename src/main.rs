@@ -3,6 +3,7 @@
 mod config;
 mod cookies;
 mod player;
+mod termio;
 mod yt;
 
 use config::{Config, QUALITIES};
@@ -818,14 +819,15 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
         eprintln!("{info}");
     }));
     let screen = term::Screen::enter()?;
-    let caps = term::probe(Duration::from_millis(400));
+    let caps = termio::probe();
+    let mut input = termio::Input::default();
     // YT_GRAPHICS=none|direct|zlib|shm overrides what the terminal reported
     let transfer = match std::env::var("YT_GRAPHICS").ok().as_deref() {
         Some("none") => None,
         Some("direct") => Some(underlay::kitty::Transfer::Direct),
         Some("zlib") => Some(underlay::kitty::Transfer::Zlib),
         Some("shm") => Some(underlay::kitty::Transfer::Shared),
-        _ => caps.transfer(),
+        _ => caps.transfer,
     };
     let (tx, rx) = channel();
     let cookie_file = jar
@@ -912,7 +914,7 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
             app.dirty = true;
         }
         if size.cols < 20 || size.rows < 5 {
-            for k in term::keys(Duration::from_millis(250)) {
+            for k in input.keys(Duration::from_millis(250)) {
                 app.key(k);
             }
             continue;
@@ -981,7 +983,7 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
             stdout.write_all(&out)?;
             stdout.flush()?;
         }
-        for k in term::keys(wait) {
+        for k in input.keys(wait) {
             app.key(k);
         }
     }
