@@ -11,7 +11,7 @@ name = "yt"
 path = "src/main.rs"
 
 [dependencies]
-underlay = { git = "https://github.com/tarilka0gg/underlay", rev = "8248659a57c0616aff0d836259f583bb0e0bcffa", default-features = false }
+underlay = { git = "https://github.com/tarilka0gg/underlay", rev = "76668a9015dfd08f7fa7e81839f32ebb40234313", default-features = false }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 ureq = { version = "3.5.2", default-features = false, features = ["rustls", "gzip"] }
 serde_json = "1.0.145"
@@ -29,7 +29,3 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = true
-
-# local underlay with the threaded mini layer until it is pushed
-[patch."https://github.com/tarilka0gg/underlay"]
-underlay = { path = "../underlay" }
