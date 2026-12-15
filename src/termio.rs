@@ -27,6 +27,42 @@ fn wait_input(timeout: Duration) -> bool {
     matches!(poll(&mut fds, Some(&timeout)), Ok(n) if n > 0)
 }
 
+/// A pipe that other threads write to when they have news for the main loop
+/// (a page, a picture), so [`Input::keys`] returns at once instead of after
+/// its timeout.
+fn wake_pipe() -> Option<&'static (rustix::fd::OwnedFd, rustix::fd::OwnedFd)> {
+    static PIPE: std::sync::OnceLock<Option<(rustix::fd::OwnedFd, rustix::fd::OwnedFd)>> = std::sync::OnceLock::new();
+    PIPE.get_or_init(|| rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK).ok())
+        .as_ref()
+}
+
+/// Make the main loop's wait for keys return now.
+pub fn wake() {
+    if let Some((_, w)) = wake_pipe() {
+        // a full pipe already holds a wake-up
+        let _ = rustix::io::write(w, &[1]);
+    }
+}
+
+/// Wait for input or a [`wake`]; true when there is input.
+fn wait_input_or_wake(timeout: Duration) -> bool {
+    let Some((r, _)) = wake_pipe() else { return wait_input(timeout) };
+    let stdin = io::stdin();
+    let mut fds = [PollFd::new(&stdin, PollFlags::IN), PollFd::new(r, PollFlags::IN)];
+    let timeout = Timespec {
+        tv_sec: timeout.as_secs() as _,
+        tv_nsec: timeout.subsec_nanos() as _,
+    };
+    if !matches!(poll(&mut fds, Some(&timeout)), Ok(n) if n > 0) {
+        return false;
+    }
+    if !fds[1].revents().is_empty() {
+        let mut drain = [0u8; 64];
+        while matches!(rustix::io::read(r, &mut drain), Ok(n) if n > 0) {}
+    }
+    !fds[0].revents().is_empty()
+}
+
 fn read_some(buf: &mut Vec<u8>) {
     let mut chunk = [0u8; 1024];
     if let Ok(n) = rustix::io::read(io::stdin(), &mut chunk) {
@@ -154,7 +190,7 @@ pub struct Input {
 
 impl Input {
     pub fn keys(&mut self, timeout: Duration) -> Vec<Key> {
-        if self.carry.is_empty() && !wait_input(timeout) {
+        if self.carry.is_empty() && !wait_input_or_wake(timeout) {
             return Vec::new();
         }
         if wait_input(Duration::ZERO) {

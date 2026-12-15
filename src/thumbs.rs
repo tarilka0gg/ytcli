@@ -118,6 +118,7 @@ fn worker(client: Client, queue: Queue, tx: Sender<(String, Option<Vec<u8>>)>) {
         if tx.send((id, bytes)).is_err() {
             return;
         }
+        crate::termio::wake();
     }
 }
 

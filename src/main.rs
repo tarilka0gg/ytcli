@@ -206,6 +206,7 @@ impl App {
         std::thread::spawn(move || {
             let page = client.page(&feed, next.as_deref());
             let _ = tx.send(Msg::Page { tab, feed, more, page });
+            termio::wake();
         });
         self.dirty = true;
     }
@@ -225,6 +226,7 @@ impl App {
                 result = player::resolve(&video.id, quality, Some(&path));
             }
             let _ = tx.send(Msg::Resolved { video, at, result: result.map(Box::new) });
+            termio::wake();
         });
         self.dirty = true;
     }
@@ -506,6 +508,7 @@ impl App {
         let (client, tx) = (self.client.clone(), self.tx.clone());
         std::thread::spawn(move || {
             let _ = tx.send(Msg::Accounts(client.accounts()));
+            termio::wake();
         });
     }
 
