@@ -172,6 +172,9 @@ struct Shared {
     volume: AtomicU32,
     /// The decoder of this generation reached the end.
     ended: AtomicBool,
+    /// Decoder runs in a row that ended without a single sample: the
+    /// server refuses the URL (403 when it expired or was never valid).
+    silent_ends: AtomicU32,
     starved: AtomicBool,
     record: Mutex<Record>,
 }
@@ -308,11 +311,16 @@ fn audio_decoder(stream: &Stream, at: f64, shared: Arc<Shared>, prod: Arc<Mutex<
         let mut bytes = vec![0u8; 32 * 1024];
         let mut samples: Vec<f32> = Vec::with_capacity(8 * 1024);
         let mut carry = 0usize;
+        let mut heard = false;
         loop {
             let n = match out.read(&mut bytes[carry..]) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => n + carry,
             };
+            if !heard {
+                heard = true;
+                shared.silent_ends.store(0, Ordering::Relaxed);
+            }
             let whole = n / 4 * 4;
             samples.clear();
             samples.extend(bytes[..whole].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
@@ -335,6 +343,9 @@ fn audio_decoder(stream: &Stream, at: f64, shared: Arc<Shared>, prod: Arc<Mutex<
             }
         }
         if current(&shared) {
+            if !heard {
+                shared.silent_ends.fetch_add(1, Ordering::Relaxed);
+            }
             shared.ended.store(true, Ordering::Release);
         }
     });
@@ -367,6 +378,15 @@ struct VideoFeed {
     /// Decoding on a GPU.
     hw: Option<Hw>,
     started: Instant,
+}
+
+/// What [`Playback::tick`] found.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Tick {
+    Playing,
+    Ended,
+    /// The server refuses the stream URLs: resolve the video again.
+    Refused,
 }
 
 /// Set once a hardware decoder failed to give a picture: skipped from then on.
@@ -537,6 +557,7 @@ impl Playback {
             frozen: AtomicU64::new(at.to_bits()),
             volume: AtomicU32::new(volume.to_bits()),
             ended: AtomicBool::new(false),
+            silent_ends: AtomicU32::new(0),
             starved: AtomicBool::new(true),
             record: Mutex::new(Record { before: 0, real: 0, play_at: u64::MAX }),
         });
@@ -698,19 +719,22 @@ impl Playback {
     }
 
     /// Restart decoders that died early (dropped connections). True once the end is reached.
-    pub fn tick(&mut self) -> bool {
+    pub fn tick(&mut self) -> Tick {
         let clock = self.clock();
         let near_end = self.stream.duration > 0.0 && clock > self.stream.duration - 2.0;
         let audio_done = self.shared.ended.load(Ordering::Acquire) && self.shared.starved.load(Ordering::Relaxed);
         if audio_done {
+            if self.shared.silent_ends.load(Ordering::Relaxed) >= 2 {
+                return Tick::Refused;
+            }
             if near_end || self.stream.live || self.stream.duration <= 0.0 {
-                return true;
+                return Tick::Ended;
             }
             if self.last_restart.elapsed() > Duration::from_secs(3) {
                 self.last_restart = Instant::now();
                 self.seek(clock);
             }
-            return false;
+            return Tick::Playing;
         }
         // a GPU decoder refused this stream (unsupported, no memory left, no
         // driver): the next one, or software
@@ -724,7 +748,7 @@ impl Playback {
                 Hw::Nvdec(_) => NVDEC_BROKEN.store(true, Ordering::Relaxed),
             }
             self.video = video_decoder(&self.stream, clock, self.size);
-            return false;
+            return Tick::Playing;
         }
         let video_dead = self
             .video
@@ -734,7 +758,7 @@ impl Playback {
             self.last_restart = Instant::now();
             self.video = video_decoder(&self.stream, clock, self.size);
         }
-        false
+        Tick::Playing
     }
 }
 
@@ -787,6 +811,7 @@ mod tests {
             frozen: AtomicU64::new(0),
             volume: AtomicU32::new(1.0f32.to_bits()),
             ended: AtomicBool::new(false),
+            silent_ends: AtomicU32::new(0),
             starved: AtomicBool::new(false),
             record: Mutex::new(Record { before: 48_000, real: 4096, play_at: u64::MAX }),
         };

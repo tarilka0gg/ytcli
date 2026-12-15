@@ -109,6 +109,8 @@ struct App {
     video_text: bool,
     /// The picture on screen (I420), kept for redraws.
     last_frame: Option<player::Frame>,
+    /// Video id and how often its URLs were fetched again after a refusal.
+    refetched: (String, u32),
     cookie_file: Option<PathBuf>,
     muted_from: Option<f32>,
     dirty: bool,
@@ -1179,6 +1181,7 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
         video_shown: false,
         video_text: false,
         last_frame: None,
+        refetched: (String::new(), 0),
         cookie_file,
         muted_from: None,
         dirty: true,
@@ -1218,11 +1221,26 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
         while let Ok(msg) = app.rx.try_recv() {
             app.handle(msg);
         }
-        let mut ended = false;
-        if let Some((_, p)) = &mut app.playing {
-            ended = p.tick();
+        let tick = app.playing.as_mut().map_or(player::Tick::Playing, |(_, p)| p.tick());
+        if tick == player::Tick::Refused
+            && let Some((video, p)) = app.playing.take()
+        {
+            // URLs expire (hours of pause) or come back 403 now and then: ask
+            // yt-dlp for fresh ones at the same spot, twice at most per video
+            let tries = if app.refetched.0 == video.id { app.refetched.1 + 1 } else { 1 };
+            app.refetched = (video.id.clone(), tries);
+            app.last_frame = None;
+            if tries <= 2 {
+                let at = p.clock();
+                drop(p);
+                app.say("stream refused, asking again…");
+                app.play(video, at);
+            } else {
+                app.view = View::List;
+                app.say("YouTube refuses this stream");
+            }
         }
-        if ended {
+        if tick == player::Tick::Ended {
             app.playing = None;
             app.last_frame = None;
             app.view = View::List;
