@@ -60,6 +60,8 @@ pub struct Page {
 pub struct Client {
     agent: ureq::Agent,
     jar: Option<Jar>,
+    /// Which Google account of the browser login (X-Goog-AuthUser).
+    account: u32,
 }
 
 impl Client {
@@ -70,7 +72,33 @@ impl Client {
             .user_agent(USER_AGENT)
             .build()
             .new_agent();
-        Client { agent, jar }
+        Client { agent, jar, account: 0 }
+    }
+
+    pub fn set_account(&mut self, slot: u32) {
+        self.account = slot;
+    }
+
+    pub fn account(&self) -> u32 {
+        self.account
+    }
+
+    /// The Google accounts of the browser login: (slot, name, channel line).
+    /// Slots that answer nothing are skipped.
+    pub fn accounts(&self) -> Vec<Account> {
+        let slots: Vec<_> = (0..6u32)
+            .map(|slot| {
+                let mut c = self.clone();
+                c.account = slot;
+                std::thread::spawn(move || {
+                    let v = c.post("account/accounts_list", json!({})).ok()?;
+                    let mut found = None;
+                    find_account(&v, &mut found);
+                    found.map(|(name, line)| Account { slot, name, line })
+                })
+            })
+            .collect();
+        slots.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
     }
 
     pub fn jar(&self) -> Option<&Jar> {
@@ -103,7 +131,7 @@ impl Client {
             req = req
                 .header("Authorization", &auth)
                 .header("Cookie", &cookie)
-                .header("X-Goog-AuthUser", "0");
+                .header("X-Goog-AuthUser", &self.account.to_string());
         }
         let mut response = req
             .config()
@@ -154,6 +182,40 @@ impl Client {
             .read_to_end(&mut bytes)
             .map_err(|e| format!("thumbnail: {e}"))?;
         Ok(bytes)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Account {
+    pub slot: u32,
+    pub name: String,
+    /// Handle and subscribers, or "No channel".
+    pub line: String,
+}
+
+/// The selected account item of an accounts_list answer.
+fn find_account(v: &Value, out: &mut Option<(String, String)>) {
+    if out.is_some() {
+        return;
+    }
+    match v {
+        Value::Object(map) => {
+            if let Some(a) = map.get("accountItem")
+                && a["isSelected"].as_bool() == Some(true)
+            {
+                let name = text(&a["accountName"]);
+                let line = [text(&a["channelHandle"]), text(&a["accountByline"])]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                *out = Some((name, line));
+                return;
+            }
+            map.values().for_each(|c| find_account(c, out));
+        }
+        Value::Array(items) => items.iter().for_each(|c| find_account(c, out)),
+        _ => {}
     }
 }
 

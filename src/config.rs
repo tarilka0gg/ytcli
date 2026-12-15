@@ -14,6 +14,8 @@ pub struct Config {
     /// Tallest video yt-dlp may pick.
     pub quality: u32,
     pub scale: f32,
+    /// Google account slot of the browser login.
+    pub account: u32,
     /// Browser profile folder or cookies.txt to sign in with (default: found automatically).
     pub cookies: Option<PathBuf>,
 }
@@ -25,6 +27,7 @@ impl Default for Config {
             style: Style::OverMini,
             quality: 720,
             scale: 2.0,
+            account: 0,
             cookies: None,
         }
     }
@@ -62,6 +65,7 @@ impl Config {
                 "volume" => c.volume = v.parse::<f32>().map_or(c.volume, |x| x.clamp(0.0, 1.0)),
                 "style" => c.style = Style::from_name(v).filter(|s| *s != Style::Image).unwrap_or(c.style),
                 "quality" => c.quality = v.parse().unwrap_or(c.quality),
+                "account" => c.account = v.parse().unwrap_or(0),
                 "scale" => c.scale = v.parse::<f32>().map_or(c.scale, |x| x.clamp(1.0, 4.0)),
                 "cookies" if !v.is_empty() => c.cookies = Some(PathBuf::from(v)),
                 _ => {}
@@ -74,11 +78,12 @@ impl Config {
         let dir = dir();
         let _ = std::fs::create_dir_all(&dir);
         let text = format!(
-            "# ytcli settings\nvolume = {:.2}\nstyle = {}\nquality = {}\n# mini ASCII this many times finer than the terminal grid\nscale = {}\n# browser profile folder or cookies.txt (empty: found automatically)\ncookies = {}\n",
+            "# ytcli settings\nvolume = {:.2}\nstyle = {}\nquality = {}\n# mini ASCII this many times finer than the terminal grid\nscale = {}\n# Google account of the browser login (a in the list picks one)\naccount = {}\n# browser profile folder or cookies.txt (empty: found automatically)\ncookies = {}\n",
             self.volume,
             self.style.name(),
             self.quality,
             self.scale,
+            self.account,
             self.cookies.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
         );
         let _ = std::fs::write(dir.join("config"), text);

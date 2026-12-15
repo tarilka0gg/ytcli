@@ -32,6 +32,7 @@ Needs `yt-dlp` and `ffmpeg`.
 | `space` | pause / resume what's playing |
 | `v` | back to the video |
 | `x` | stop |
+| `a` | pick the Google account (when the browser login holds several) |
 | `r` | reload the tab |
 | `o` | open in the browser |
 | `q` | quit |

@@ -19,7 +19,7 @@ use underlay::kitty::Kitty;
 use underlay::term::{self, Key};
 use underlay::{Options, Style};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
-use yt::{Client, Feed, Page, Video};
+use yt::{Account, Client, Feed, Page, Video};
 
 const TAB_NAMES: [&str; 5] = ["Home", "Subscriptions", "Search", "History", "Watch later"];
 const VIDEO_ID: u32 = 1;
@@ -36,6 +36,7 @@ enum Msg {
         more: bool,
         page: Result<Page, String>,
     },
+    Accounts(Vec<Account>),
     Thumb {
         id: String,
         image: Option<Arc<RgbaImage>>,
@@ -92,6 +93,10 @@ struct App {
     resolving: Option<(String, String)>,
     thumbs: HashMap<String, Option<Arc<RgbaImage>>>,
     thumb_asked: Option<(String, Instant)>,
+    /// Account picker: None closed, Some(empty) loading.
+    accounts: Option<Vec<Account>>,
+    account_sel: usize,
+    account_name: Option<String>,
     status: Option<(String, Instant)>,
     cell: (u16, u16),
     video_kitty: Option<Kitty>,
@@ -290,6 +295,20 @@ impl App {
                     self.want_thumb();
                 }
             }
+            Msg::Accounts(list) => {
+                if let Some(a) = list.iter().find(|a| a.slot == self.client.account()) {
+                    self.account_name = Some(a.name.clone());
+                }
+                if self.accounts.is_some() {
+                    if list.is_empty() {
+                        self.accounts = None;
+                        self.say("no accounts found in the browser login");
+                    } else {
+                        self.account_sel = list.iter().position(|a| a.slot == self.client.account()).unwrap_or(0);
+                        self.accounts = Some(list);
+                    }
+                }
+            }
             Msg::Thumb { id, image } => {
                 self.thumbs.insert(id, image);
             }
@@ -352,6 +371,22 @@ impl App {
     fn key(&mut self, key: Key) {
         if key == Key::CtrlC {
             self.quit = true;
+            return;
+        }
+        if let Some(list) = &self.accounts {
+            match key {
+                Key::Down | Key::Char('j') => self.account_sel = (self.account_sel + 1).min(list.len().saturating_sub(1)),
+                Key::Up | Key::Char('k') => self.account_sel = self.account_sel.saturating_sub(1),
+                Key::Enter => {
+                    if let Some(a) = list.get(self.account_sel).cloned() {
+                        self.accounts = None;
+                        self.switch_account(a);
+                    }
+                }
+                Key::Esc | Key::Char('q' | 'a') => self.accounts = None,
+                _ => {}
+            }
+            self.dirty = true;
             return;
         }
         if let Some(input) = &mut self.input {
@@ -441,6 +476,7 @@ impl App {
         let len = t.videos.len();
         match key {
             Key::Char('q') => self.quit = true,
+            Key::Char('a') => self.open_accounts(),
             Key::Char(c @ '1'..='5') => self.switch_tab(c as usize - '1' as usize),
             Key::Tab => self.switch_tab((self.tab + 1) % TAB_NAMES.len()),
             Key::BackTab => self.switch_tab((self.tab + TAB_NAMES.len() - 1) % TAB_NAMES.len()),
@@ -491,6 +527,37 @@ impl App {
         self.want_thumb();
     }
 
+    fn fetch_accounts(&self) {
+        if self.client.jar().is_none() {
+            return;
+        }
+        let (client, tx) = (self.client.clone(), self.tx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Accounts(client.accounts()));
+        });
+    }
+
+    fn open_accounts(&mut self) {
+        if self.client.jar().is_none() {
+            self.say("not signed in: no browser login found");
+            return;
+        }
+        self.accounts = Some(Vec::new());
+        self.fetch_accounts();
+    }
+
+    fn switch_account(&mut self, a: Account) {
+        self.client.set_account(a.slot);
+        self.config.account = a.slot;
+        self.account_name = Some(a.name.clone());
+        for t in self.tabs.iter_mut() {
+            *t = Tab::new(t.feed.clone());
+        }
+        let tab = self.tab;
+        self.load(tab, false);
+        self.say(format!("account: {} {}", a.name, a.line));
+    }
+
     fn next_scale(&mut self) {
         let i = config::SCALES.iter().position(|s| (*s - self.config.scale).abs() < 0.01).map_or(0, |i| (i + 1) % config::SCALES.len());
         self.config.scale = config::SCALES[i];
@@ -526,7 +593,7 @@ impl App {
             left = format!("{icon} {}  {} / {}", v.title, now_secs(p.clock()), total);
         }
         let hints = match self.view {
-            View::List => "enter play  / search  1-5 tabs  v video  space pause  o browser  q quit",
+            View::List => "enter play  / search  1-5 tabs  a account  v video  space pause  q quit",
             View::Player => "space pause  ←→ 5s  ↑↓ 1m  +- vol  g style  z size  r quality  esc list  q stop",
         };
         let hints_w = hints.width();
@@ -567,7 +634,10 @@ impl App {
                     .into_iter()
                     .find(|b| src.contains(b))
                     .unwrap_or("cookies.txt");
-                format!("● signed in · {from}")
+                match &self.account_name {
+                    Some(name) => format!("● {name} · {from}  (a: account)"),
+                    None => format!("● signed in · {from}  (a: account)"),
+                }
             }
             None => "○ not signed in".to_string(),
         };
@@ -664,6 +734,28 @@ impl App {
         }
         self.thumb_shown = placed;
         let _ = write!(out, "\x1b[{rows};1H{}", self.status_line(cols));
+        if let Some(list) = &self.accounts {
+            let w = 50.min(cols.saturating_sub(4));
+            let h = list.len().max(1) + 4;
+            let (x, y) = ((cols - w) / 2 + 1, (rows.saturating_sub(h)) / 2 + 1);
+            let line = |out: &mut Vec<u8>, r: usize, text: &str, style: &str| {
+                let _ = write!(out, "\x1b[{};{x}H{SELECT_BG}{style}{}\x1b[0m", y + r, fit(text, w));
+            };
+            line(out, 0, "", "");
+            line(out, 1, "  Google account (enter: use · esc: close)", "\x1b[1m");
+            if list.is_empty() {
+                line(out, 2, "  loading…", DIM);
+            }
+            for (i, a) in list.iter().enumerate() {
+                let mark = if i == self.account_sel { "▌ " } else { "  " };
+                let current = if a.slot == self.client.account() { " ●" } else { "" };
+                let text = format!("{mark}{}{current}   {}", a.name, a.line);
+                let style = if i == self.account_sel { ACCENT } else { "" };
+                line(out, 2 + i, &text, style);
+            }
+            line(out, h - 2, "", "");
+            line(out, h - 1, "", "");
+        }
     }
 
     /// Video frame (when given) and the status line.
@@ -867,9 +959,11 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
         .as_ref()
         .map(|_| cookies::private_dir().join(format!("ytcli-{}.cookies", std::process::id())));
     let size = term::size()?;
+    let mut client = Client::new(jar);
+    client.set_account(config.account);
     let mut app = App {
         config,
-        client: Client::new(jar),
+        client,
         tabs: vec![
             Tab::new(Feed::Home),
             Tab::new(Feed::Subscriptions),
@@ -886,6 +980,9 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
         resolving: None,
         thumbs: HashMap::new(),
         thumb_asked: None,
+        accounts: None,
+        account_sel: 0,
+        account_name: None,
         status: None,
         cell: caps.cell.or(size.cell).unwrap_or((8, 16)),
         video_kitty: transfer.map(|t| Kitty::new(t, VIDEO_ID)),
@@ -909,6 +1006,7 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
     } else {
         app.load(0, false);
     }
+    app.fetch_accounts();
     if app.client.jar().is_none() && !app.tabs.is_empty() {
         app.say("not signed in: no Firefox/Zen profile with a YouTube login found");
     }
