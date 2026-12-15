@@ -6,6 +6,7 @@ mod player;
 mod streams;
 mod termio;
 mod thumbs;
+mod tiles;
 mod yt;
 
 use config::{Config, QUALITIES};
@@ -143,9 +144,8 @@ struct App {
     /// Ids on screen now (a thumbnail arriving for one of them redraws).
     visible: HashSet<String>,
     transfer: Option<underlay::kitty::Transfer>,
-    /// One image slot per grid tile.
-    grid_kitty: HashMap<u32, Kitty>,
-    grid_shown: Vec<u32>,
+    /// Grid pictures, each sent to the terminal once.
+    tiles: Option<tiles::Tiles>,
     grid_cols: usize,
     /// Account picker: None closed, Some(empty) loading.
     accounts: Option<Vec<Account>>,
@@ -1166,10 +1166,8 @@ impl App {
     }
 
     fn clear_grid(&mut self, out: &mut Vec<u8>) {
-        for slot in self.grid_shown.drain(..) {
-            if let Some(k) = self.grid_kitty.get(&slot) {
-                k.delete(out);
-            }
+        if let Some(t) = &mut self.tiles {
+            t.clear(out);
         }
     }
 
@@ -1221,7 +1219,9 @@ impl App {
         let ahead: Vec<String> = t.videos.iter().skip(first).take(ncols * vis_rows * 2).map(|v| v.id.clone()).collect();
         let (selected, loading_more) = (t.selected, t.loading && !t.videos.is_empty());
         self.thumbs.want(ahead.iter().map(String::as_str), true);
-        let mut used = Vec::new();
+        if let Some(t) = &mut self.tiles {
+            t.begin();
+        }
         for (i, v) in shown.iter().enumerate() {
             let (x, y) = (x0 + (i % ncols) * (tile_w + gap), 2 + (i / ncols) * tile_h);
             self.visible.insert(v.id.clone());
@@ -1229,12 +1229,11 @@ impl App {
             match self.thumbs.render(&v.id, style, tile_w as u16, thumb_h as u16, self.cell, self.config.scale) {
                 Some(r) => {
                     let (frame, fine) = (&r.0, r.1);
-                    if let (Some(layer), Some(tr)) = (&frame.layer, self.transfer) {
-                        let slot = 10 + i as u32;
-                        let k = self.grid_kitty.entry(slot).or_insert_with(|| Kitty::new(tr, slot));
+                    if let (Some(layer), Some(tiles)) = (&frame.layer, &mut self.tiles) {
                         let (lc, lr) = if fine { (tile_w as u16, thumb_h as u16) } else { (frame.cols, frame.layer_rows) };
-                        let _ = k.place(out, layer, x as u16, y as u16, lc, lr, true);
-                        used.push(slot);
+                        // the same picture drawn the same way: one image in the terminal
+                        let key = format!("{} {} {} {}x{} {lc}x{lr}", v.id, style.name(), self.config.scale, layer.width(), layer.height());
+                        tiles.place(out, &key, layer, x as u16, y as u16, lc, lr);
                     }
                     if !fine {
                         frame.write_text(out, x as u16, y as u16);
@@ -1264,14 +1263,9 @@ impl App {
             let sub = [v.channel.as_str(), v.duration.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · ");
             let _ = write!(out, "\x1b[{};{}H{bg} {DIM}{}\x1b[0m", ty + 2, x + 1, fit(&sub, tile_w.saturating_sub(1)));
         }
-        for slot in std::mem::take(&mut self.grid_shown) {
-            if !used.contains(&slot)
-                && let Some(k) = self.grid_kitty.get(&slot)
-            {
-                k.delete(out);
-            }
+        if let Some(t) = &mut self.tiles {
+            t.end(out);
         }
-        self.grid_shown = used;
         if loading_more {
             let _ = write!(out, "\x1b[{};{}H{DIM}loading more…\x1b[0m", rows - 1, x0 + 3);
         }
@@ -1796,8 +1790,7 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
         timeline: std::cell::Cell::new((0, 0, 0)),
         loop_from: None,
         transfer,
-        grid_kitty: HashMap::new(),
-        grid_shown: Vec::new(),
+        tiles: transfer.map(tiles::Tiles::new),
         grid_cols: 1,
         accounts: None,
         account_sel: 0,
