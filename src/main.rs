@@ -1060,7 +1060,13 @@ impl App {
             k.delete(out);
             self.video_shown = false;
         }
-        out.extend_from_slice(b"\x1b[0m\x1b[2J\x1b[H");
+        // rows cleared one by one: `ESC[2J` would delete the grid pictures
+        // kept in the terminal
+        out.extend_from_slice(b"\x1b[0m");
+        for row in 1..=size.rows {
+            let _ = write!(out, "\x1b[{row};1H\x1b[2K");
+        }
+        out.extend_from_slice(b"\x1b[H");
         // tab bar
         self.hits.clear();
         let mut bar = String::from(" ");
@@ -1162,6 +1168,12 @@ impl App {
                     let _ = write!(out, "\x1b[3;{}H{DIM}loading…\x1b[0m", right + 3);
                 }
             }
+        }
+    }
+
+    fn forget_tiles(&mut self, out: &mut Vec<u8>) {
+        if let Some(t) = &mut self.tiles {
+            t.forget(out);
         }
     }
 
@@ -1434,6 +1446,7 @@ impl App {
         let area_rows = rows.saturating_sub(1).max(1);
         let style = if self.video_kitty.is_some() { self.config.style } else { self.config.style.fallback() };
         if full {
+            self.forget_tiles(out);
             out.extend_from_slice(b"\x1b[0m\x1b[2J");
         }
         if !picture && !full {
@@ -1444,6 +1457,9 @@ impl App {
             let samples = video_samples(img, &layout);
             if fine && self.video_text {
                 // no text layer at this size: wipe "loading…" and old letters
+                if let Some(t) = &mut self.tiles {
+                    t.forget(out);
+                }
                 out.extend_from_slice(b"\x1b[0m\x1b[2J");
             }
             self.video_text = !fine;

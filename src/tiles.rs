@@ -109,6 +109,22 @@ impl Tiles {
     }
 }
 
+impl Tiles {
+    /// Delete every grid picture from the terminal and forget them: before
+    /// a screen clear (`ESC[2J` deletes images in some terminals), so
+    /// they are sent again next time instead of placed as missing.
+    pub fn forget(&mut self, out: &mut Vec<u8>) {
+        for &id in self.keys.keys() {
+            let _ = write!(out, "\x1b_Ga=d,d=I,i={id},q=2\x1b\\");
+        }
+        self.ids.clear();
+        self.keys.clear();
+        self.lru.clear();
+        self.shown.clear();
+        self.placing.clear();
+    }
+}
+
 /// Delete the placements of image `id`, keeping its data.
 fn hide(out: &mut Vec<u8>, id: u32) {
     let _ = write!(out, "\x1b_Ga=d,d=i,i={id},q=2\x1b\\");
@@ -144,6 +160,14 @@ mod tests {
         out.clear();
         t.clear(&mut out);
         assert_eq!(count(&out, "a=d,d=i,"), 2);
+        // after a screen clear everything is sent again
+        out.clear();
+        t.forget(&mut out);
+        assert_eq!(count(&out, "a=d,d=I,"), 3);
+        t.begin();
+        t.place(&mut out, "a", &img, 0, 0, 2, 1);
+        t.end(&mut out);
+        assert_eq!(count(&out, "a=T"), 1);
     }
 
     #[test]
