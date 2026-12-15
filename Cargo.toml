@@ -21,6 +21,7 @@ base64 = "0.23.1"
 cpal = { version = "0.18.2", default-features = false }
 ringbuf = "0.4.8"
 unicode-width = "0.2.2"
+libc = "0.2.191"
 rustix = { version = "1.1.6", default-features = false, features = ["std", "termios", "process", "pipe", "event", "shm", "fs"] }
 
 [profile.release]

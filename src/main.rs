@@ -107,7 +107,8 @@ struct App {
     video_shown: bool,
     /// Text (letters or "loading…") is on the video area.
     video_text: bool,
-    last_frame: Option<RgbaImage>,
+    /// The picture on screen (I420), kept for redraws.
+    last_frame: Option<player::Frame>,
     cookie_file: Option<PathBuf>,
     muted_from: Option<f32>,
     dirty: bool,
@@ -318,7 +319,7 @@ impl App {
             p.set_video(false);
         }
         if let (Some((_, p)), Some(f)) = (self.playing.as_ref(), self.last_frame.take()) {
-            p.recycle(f.into_raw());
+            p.recycle(f.data);
         }
         self.dirty = true;
     }
@@ -874,41 +875,29 @@ impl App {
         }
         if !picture && !full {
         } else if let Some(img) = &self.last_frame {
-            if style == Style::Image && let Some(k) = &mut self.video_kitty {
-                // the frame itself, scaled by the terminal: no work per pixel here
-                let (iw, ih) = img.dimensions();
-                let (cw, ch) = (f32::from(self.cell.0), f32::from(self.cell.1));
-                let (aw, ah) = (f32::from(cols) * cw, f32::from(area_rows) * ch);
-                let scale = (aw / iw as f32).min(ah / ih as f32);
-                let c = ((iw as f32 * scale / cw).round() as u16).clamp(1, cols);
-                let r = ((ih as f32 * scale / ch).round() as u16).clamp(1, area_rows);
-                let _ = k.place(out, img, (cols - c) / 2, (area_rows - r) / 2, c, r, true);
-                self.video_shown = true;
-            } else {
-                let (vw, vh) = self.playing.as_ref().map_or(img.dimensions(), |(_, p)| (p.stream.width, p.stream.height));
-                let layout = video_layout((vw, vh), style, cols, area_rows, self.cell, self.config.scale);
-                let fine = layout.fine;
-                let frame = video_art(img, &layout);
-                if fine && self.video_text {
-                    // no text layer at this size: wipe "loading…" and old letters
-                    out.extend_from_slice(b"\x1b[0m\x1b[2J");
+            let (vw, vh) = self.playing.as_ref().map_or(img.size, |(_, p)| (p.stream.width, p.stream.height));
+            let layout = video_layout((vw, vh), style, cols, area_rows, self.cell, self.config.scale);
+            let fine = layout.fine;
+            let frame = video_art(img, &layout);
+            if fine && self.video_text {
+                // no text layer at this size: wipe "loading…" and old letters
+                out.extend_from_slice(b"\x1b[0m\x1b[2J");
+            }
+            self.video_text = !fine;
+            match (&frame.layer, &mut self.video_kitty) {
+                (Some(layer), Some(k)) => {
+                    let (lc, lr) = if fine { (cols, area_rows) } else { (frame.cols, frame.layer_rows) };
+                    let _ = k.place(out, layer, 0, 0, lc, lr, true);
+                    self.video_shown = true;
                 }
-                self.video_text = !fine;
-                match (&frame.layer, &mut self.video_kitty) {
-                    (Some(layer), Some(k)) => {
-                        let (lc, lr) = if fine { (cols, area_rows) } else { (frame.cols, frame.layer_rows) };
-                        let _ = k.place(out, layer, 0, 0, lc, lr, true);
-                        self.video_shown = true;
-                    }
-                    (None, Some(k)) if self.video_shown => {
-                        k.delete(out);
-                        self.video_shown = false;
-                    }
-                    _ => {}
+                (None, Some(k)) if self.video_shown => {
+                    k.delete(out);
+                    self.video_shown = false;
                 }
-                if !fine {
-                    frame.write_text(out, 0, 0);
-                }
+                _ => {}
+            }
+            if !fine {
+                frame.write_text(out, 0, 0);
             }
         } else if full {
             let msg = match &self.playing {
@@ -932,9 +921,6 @@ impl App {
             return None;
         }
         let style = if self.video_kitty.is_some() { self.config.style } else { self.config.style.fallback() };
-        if style == Style::Image {
-            return Some((p.stream.width, p.stream.height));
-        }
         let rows = size.rows.saturating_sub(1).max(1);
         let layout = video_layout((p.stream.width, p.stream.height), style, size.cols, rows, self.cell, self.config.scale);
         let (_, _, w, h) = layout.fit;
@@ -1050,25 +1036,13 @@ fn video_layout(video: (u32, u32), style: Style, cols: u16, rows: u16, cell: (u1
     Layout { style, opts, fine, grid: (sw, sh), fit: ((sw - fw) / 2, (sh - fh) / 2, fw, fh) }
 }
 
-/// One video frame drawn in the layout's style. A frame of another size (the
-/// decoder is still restarting after a resize) is stretched to the fit.
-fn video_art(img: &RgbaImage, l: &Layout) -> underlay::Frame {
+/// One video frame drawn in the layout's style. The decoder delivers the fit's
+/// size; a frame of the old size while it restarts after a resize is placed
+/// as it is for that moment.
+fn video_art(frame: &player::Frame, l: &Layout) -> underlay::Frame {
     let (sw, sh) = l.grid;
-    let (ox, oy, fw, fh) = l.fit;
-    let (iw, ih) = (img.width() as usize, img.height() as usize);
-    if (iw, ih) == (fw, fh) {
-        let samples = underlay::Samples::from_rgba(img, sw / 2, sh / 4, ox, oy);
-        return underlay::render_samples(&samples, l.style, &l.opts);
-    }
-    let raw = img.as_raw();
-    let samples = underlay::Samples::from_fn(sw / 2, sh / 4, |x, y| {
-        if iw == 0 || ih == 0 || x < ox || y < oy || x >= ox + fw || y >= oy + fh {
-            return ([0.0; 3], 0.0);
-        }
-        let (px, py) = ((x - ox) * iw / fw, (y - oy) * ih / fh);
-        let i = (py * iw + px) * 4;
-        ([f32::from(raw[i]), f32::from(raw[i + 1]), f32::from(raw[i + 2])], 1.0)
-    });
+    let (ox, oy, _, _) = l.fit;
+    let samples = underlay::Samples::from_yuv420(&frame.data, frame.size.0, frame.size.1, sw / 2, sh / 4, ox, oy);
     underlay::render_samples(&samples, l.style, &l.opts)
 }
 
@@ -1093,7 +1067,33 @@ options:
 
 needs yt-dlp and ffmpeg. Settings: ~/.config/ytcli/config";
 
+/// Set by SIGHUP (the terminal closed) or SIGTERM: leave the main loop so the
+/// normal clean-up runs (decoders stopped, shared memory pictures unlinked).
+static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn on_stop_signal(_: libc::c_int) {
+    STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn main() {
+    // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
+    unsafe {
+        let handler = on_stop_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        libc::signal(libc::SIGHUP, handler);
+        libc::signal(libc::SIGTERM, handler);
+    }
+    // pictures of earlier runs that were killed would stay in RAM until reboot
+    underlay::kitty::remove_stale();
+    // Every frame allocates ~20 MB of samples and a 12 MB layer and frees them.
+    // glibc would keep that memory in per-thread arenas and a heap whose mmap
+    // threshold grows with each big free (~20 MB more resident): one arena,
+    // and big blocks always mapped, so they go back to the system at once.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: mallopt only changes malloc parameters; called before any thread starts.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 1);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 256 * 1024);
+    }
     let mut config = Config::load();
     let mut words = Vec::new();
     let mut no_login = false;
@@ -1204,7 +1204,7 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
     let mut last_size = size;
     let mut last_second = u64::MAX;
     let mut last_view = app.view;
-    while !app.quit {
+    while !app.quit && !STOP.load(std::sync::atomic::Ordering::Relaxed) {
         let size = term::size()?;
         if size != last_size {
             last_size = size;
@@ -1274,11 +1274,10 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
                     }
                     let (due, _) = p.due_frame();
                     if let Some(f) = due {
-                        let (w, h) = p.frame_size();
                         if let Some(old) = app.last_frame.take() {
-                            p.recycle(old.into_raw());
+                            p.recycle(old.data);
                         }
-                        app.last_frame = RgbaImage::from_raw(w, h, f.data);
+                        app.last_frame = Some(f);
                         new_frame = true;
                     }
                     let second = p.clock() as u64;

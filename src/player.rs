@@ -343,9 +343,17 @@ fn audio_decoder(stream: &Stream, at: f64, shared: Arc<Shared>, prod: Arc<Mutex<
 
 // ---------------------------------------------------------------- video
 
+/// One decoded picture: planar YUV 4:2:0 (I420), BT.709 TV range.
 pub struct Frame {
     pub pts: f64,
     pub data: Vec<u8>,
+    pub size: (u32, u32),
+}
+
+/// Bytes of one I420 picture.
+fn i420_len(w: u32, h: u32) -> usize {
+    let (w, h) = (w as usize, h as usize);
+    w * h + 2 * w.div_ceil(2) * h.div_ceil(2)
 }
 
 struct VideoFeed {
@@ -434,25 +442,24 @@ fn video_decoder(stream: &Stream, at: f64, size: (u32, u32)) -> Option<VideoFeed
     match hw {
         Some(Hw::Vaapi(node)) => cmd.args(["-hwaccel", "vaapi", "-hwaccel_device", node, "-hwaccel_output_format", "vaapi"]),
         Some(Hw::Nvdec(decoder)) => cmd.args(["-c:v", decoder]),
-        // a few decoder threads are plenty to 1080p, and each keeps frames in memory
-        None => cmd.args(["-threads", if big { "0" } else { "3" }]),
+        // each decoder thread keeps frames (~5 MB at 720p); one decodes 720p60
+        // many times over, two 1080p60
+        None => cmd.args(["-threads", if big { "0" } else if stream.height > 720 { "2" } else { "1" }]),
     };
     ffmpeg_input(&mut cmd, url, at, stream.live, stream.user_agent.as_deref());
     let fps = format!("{:.3}", stream.fps);
     // Scaling 4K/8K down is the slow step once decoding is fast: give it threads.
     // Output-side threads otherwise: without `-threads 1` ffmpeg starts ~30
     // threads and keeps 200 MB.
-    // A full-screen sample grid is ~1 MP of RGBA: one scaler thread makes it
-    // only just in real time at 60 fps next to the drawing threads.
-    let out_px = u64::from(w) * u64::from(h);
-    let scalers = if big && !matches!(hw, Some(Hw::Vaapi(_))) { "8" } else if out_px > 400_000 { "4" } else { "1" };
+    // I420 out of a ≤1080p source is a cheap scale: one thread
+    let scalers = if big && !matches!(hw, Some(Hw::Vaapi(_))) { "8" } else { "1" };
     let filter = match hw {
         // NV12 on the GPU needs even sizes: scale there to the even size above,
         // download, cut the odd column/row off on the CPU
         Some(Hw::Vaapi(_)) => format!("scale_vaapi=w={}:h={}:format=nv12,hwdownload,format=nv12,crop={w}:{h}:0:0", w + w % 2, h + h % 2),
-        _ => format!("scale={w}:{h}"),
+        _ => format!("scale={w}:{h}:out_color_matrix=bt709:out_range=tv"),
     };
-    cmd.args(["-an", "-sn", "-threads", "1", "-filter_threads", scalers, "-r", &fps, "-fps_mode", "cfr", "-vf", &filter, "-pix_fmt", "rgba", "-avioflags", "direct", "-f", "rawvideo", "-"]);
+    cmd.args(["-an", "-sn", "-threads", "1", "-filter_threads", scalers, "-r", &fps, "-fps_mode", "cfr", "-vf", &filter, "-pix_fmt", "yuv420p", "-avioflags", "direct", "-f", "rawvideo", "-"]);
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let mut out = child.stdout.take()?;
     // a 64 KiB pipe means ~60 reads (and wakeups) per frame; 1 MiB is the usual max
@@ -466,7 +473,7 @@ fn video_decoder(stream: &Stream, at: f64, size: (u32, u32)) -> Option<VideoFeed
     let start = if stream.live { 0.0 } else { at };
     let step = 1.0 / stream.fps;
     std::thread::spawn(move || {
-        let size = (w * h * 4) as usize;
+        let size = i420_len(w, h);
         for n in 0u64.. {
             let mut data = pool_rx.try_recv().unwrap_or_else(|_| vec![0u8; size]);
             // buffers from before a size change
@@ -475,7 +482,7 @@ fn video_decoder(stream: &Stream, at: f64, size: (u32, u32)) -> Option<VideoFeed
                 break;
             }
             got_writer.store(true, Ordering::Release);
-            if tx.send(Frame { pts: start + n as f64 * step, data }).is_err() {
+            if tx.send(Frame { pts: start + n as f64 * step, data, size: (w, h) }).is_err() {
                 return;
             }
         }
@@ -612,10 +619,6 @@ impl Playback {
         } else if self.video.is_none() {
             self.video = video_decoder(&self.stream, self.clock(), self.size);
         }
-    }
-
-    pub fn frame_size(&self) -> (u32, u32) {
-        self.size
     }
 
     /// Decode at another size (restarts the picture decoder where the clock is).
