@@ -215,12 +215,18 @@ impl App {
     }
 
     fn play(&mut self, video: Video, at: f64) {
+        self.play_with(video, at, false);
+    }
+
+    /// `full`: the whole yt-dlp, JS challenge included, and no stored stream
+    /// (after YouTube refused one).
+    fn play_with(&mut self, video: Video, at: f64, full: bool) {
         self.resolving = Some((video.id.clone(), video.title.clone()));
         let (tx, quality) = (self.tx.clone(), self.config.quality);
         // resolved before and good for 10 more minutes at least: no yt-dlp
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         self.streams.retain(|(_, _, s)| s.expires().is_some_and(|e| e > now + 600));
-        if let Some((_, _, s)) = self.streams.iter().find(|(id, q, _)| *id == video.id && *q == quality) {
+        if let Some((_, _, s)) = self.streams.iter().find(|(id, q, _)| !full && *id == video.id && *q == quality) {
             let _ = tx.send(Msg::Resolved { video, at, result: Ok(Box::new(s.clone())) });
             termio::wake();
             self.dirty = true;
@@ -229,13 +235,16 @@ impl App {
         let jar = self.client.jar().cloned();
         let cookie_file = self.cookie_file.clone();
         std::thread::spawn(move || {
-            let mut result = player::resolve(&video.id, quality, None);
+            let mut result = player::resolve(&video.id, quality, None, full);
+            if result.is_err() && !full {
+                result = player::resolve(&video.id, quality, None, true);
+            }
             // age-restricted or members-only: try again signed in
             if result.is_err()
                 && let (Some(jar), Some(path)) = (jar, cookie_file)
                 && jar.write_netscape(&path).is_ok()
             {
-                result = player::resolve(&video.id, quality, Some(&path));
+                result = player::resolve(&video.id, quality, Some(&path), true);
             }
             let _ = tx.send(Msg::Resolved { video, at, result: result.map(Box::new) });
             termio::wake();
@@ -1263,7 +1272,7 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
                 let at = p.clock();
                 drop(p);
                 app.say("stream refused, asking again…");
-                app.play(video, at);
+                app.play_with(video, at, true);
             } else {
                 app.view = View::List;
                 app.say("YouTube refuses this stream");

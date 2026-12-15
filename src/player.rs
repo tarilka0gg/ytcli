@@ -65,9 +65,15 @@ fn format_for(quality: u32) -> String {
     )
 }
 
-pub fn resolve(id: &str, quality: u32, cookies: Option<&Path>) -> Result<Stream, String> {
+/// Ask yt-dlp for the stream URLs. Without `js` it skips YouTube's JS
+/// challenge (a deno run of ~0.6 s that fails here anyway): the clients it
+/// asks give full-speed URLs without it, and resolving takes half the time.
+pub fn resolve(id: &str, quality: u32, cookies: Option<&Path>, js: bool) -> Result<Stream, String> {
     let mut cmd = Command::new("yt-dlp");
     cmd.args(["-J", "--no-playlist", "--no-warnings", "-f", &format_for(quality)]);
+    if !js {
+        cmd.arg("--no-js-runtimes");
+    }
     if let Some(c) = cookies {
         cmd.arg("--cookies").arg(c);
     }
