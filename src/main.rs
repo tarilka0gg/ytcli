@@ -1049,9 +1049,13 @@ impl App {
             self.config.style.name(),
         )
         .width();
-        let title_w = (cols / 3).max(10);
         // one column spare: a character in the last cell can scroll the screen
-        let bar_w = cols.saturating_sub(title_w + right_w + icon.width() + 4);
+        let room = cols.saturating_sub(right_w + icon.width() + 4);
+        // the title as wide as it is (no padding gap before the timeline),
+        // leaving the timeline a fifth of the line at least
+        let min_bar = (cols / 5).max(10).min(room);
+        let title_w = v.title.width().min(room - min_bar);
+        let bar_w = room - title_w;
         let progress = if p.stream.duration > 0.0 { (clock / p.stream.duration).clamp(0.0, 1.0) } else { 0.0 };
         let filled = (progress * bar_w as f64).round() as usize;
         format!(
