@@ -1,29 +1,68 @@
 # ytcli
 
-`yt` is a light terminal YouTube player. You browse your own feeds, and the
-video plays right in the terminal: in Ghostty, kitty and other terminals with
-kitty graphics it's the real picture, and elsewhere it falls back to text art
-drawn by [underlay](https://github.com/tarilka0gg/underlay).
+A light terminal YouTube player, written in Rust.
 
-- **Your account, no password:** it reads the YouTube cookies of the
-  Firefox-family browser you're signed in with (Zen, Firefox, LibreWolf,
-  Floorp, Waterfox) at every start and keeps no copy. For other browsers,
-  export a Netscape `cookies.txt` to `~/.config/ytcli/cookies.txt`.
-- **Tabs:** Home, Subscriptions, Search, History, Watch later, as a grid of
-  tiles or a list (`v`). Thumbnails load in parallel as soon as a page
-  arrives and stay cached in `~/.cache/ytcli/thumbs` for two weeks.
-- **Light:** video is drawn with underlay (over-mini: letters over a half-size
-  ASCII layer, like mcli), decoded straight at the size of its sample grid;
-  `g` switches between the mini styles (over-mini, edge-mini, mini). The picture goes
-  to the terminal through shared memory and the
-  terminal scales it, so `yt` itself uses ~3 % of one core at 720p. ffmpeg
-  decodes H.264 with a few threads (~7 %).
-- **Sound in the background:** leave the video with Esc and it keeps playing
-  as audio while you browse; `w` brings the picture back.
+ytcli browses your own YouTube (Home, Subscriptions, History, Watch later and search) through your browser's login, and plays the video right in the terminal. In Ghostty, kitty and other terminals with kitty graphics, the video and the thumbnails are real pictures drawn by [underlay](https://github.com/tarilka0gg/underlay); elsewhere they fall back to text art. It stays light while it plays: `yt` itself uses about 3 % of one core at 720p.
 
-Needs `ffmpeg`, and `yt-dlp` for what YouTube's player API does not give `yt` directly (live streams, videos that need a sign-in): stream URLs normally come from one request to that API, ~0.3 s.
+The command is `yt`.
 
-## Keys
+## Screenshots
+
+**Search.** Results as a grid of tiles with their thumbnails. Every tab looks like this: Home, Subscriptions, Search, History and Watch later.
+
+![Search results as tiles](assets/screens/grid.png)
+
+**List view.** `v` switches to a list with a preview of the selected video on the right.
+
+![List view with a preview](assets/screens/list.png)
+
+**Playing.** The video fills the terminal, with the timeline, volume and the keys in one line at the bottom. `Esc` goes back to the list while the sound keeps playing.
+
+![A video playing](assets/screens/player.png)
+
+<sub>Screenshots taken in Ghostty, signed out, with Blender Studio's open movie CHARGE (CC BY).</sub>
+
+## What it does
+
+- **Your account, no password.** It reads the YouTube cookies of the Firefox-family browser you're signed in with (Zen, Firefox, LibreWolf, Floorp, Waterfox) at every start and keeps no copy. For other browsers, export a Netscape `cookies.txt` to `~/.config/ytcli/cookies.txt`. Without a login, search and playback still work.
+- **Your feeds.** Home, Subscriptions, Search, History and Watch later, as tiles or as a list. Subscriptions can also be shown by channel (`c`): channel names on the left, the chosen channel's videos as tiles on the right.
+- **Fast to browse.** Thumbnails load in parallel as soon as a page arrives, the next channels and History are fetched ahead in the background, and each picture is sent to the terminal once. They stay cached in `~/.cache/ytcli/thumbs` for two weeks. Recent searches come back with `/` and `↑`.
+- **Starts quickly.** Stream URLs come from one request to YouTube's player API (~0.3 s); `yt-dlp` is used only for what that API doesn't give (live streams, videos that need a sign-in). If YouTube refuses or stalls a stream, `yt` gets a new one and carries on from the same spot.
+- **Light video.** ffmpeg decodes straight to the size drawn, and the picture goes to the terminal through shared memory. Above 1080p, decoding moves to the GPU (VA-API on the integrated GPU first, then NVDEC). `g` switches between three drawing styles (over-mini, edge-mini, mini).
+- **Sound in the background.** Leave the video with `Esc` and it keeps playing as audio while you browse; `w` brings the picture back. When a video ends, the next one in the list plays, it repeats, or it stops (`e`); `l` loops the current video.
+- **Mouse.** Click tabs, tiles and channels, scroll with the wheel, click the timeline to jump.
+
+## Build and install
+
+Linux, with Rust 1.88 or newer, a C compiler, ALSA headers and pkg-config:
+
+```sh
+git clone https://github.com/tarilka0gg/ytcli
+cd ytcli
+cargo build --release
+install -Dm755 target/release/yt ~/.local/bin/yt
+```
+
+Packages for the build:
+
+| Distro | Packages |
+|---|---|
+| Gentoo | `media-libs/alsa-lib` `virtual/pkgconfig` |
+| Arch | `alsa-lib` `pkgconf` |
+| Debian / Ubuntu | `libasound2-dev` `pkg-config` `build-essential` |
+
+At runtime it needs `ffmpeg`, and `yt-dlp` for live streams and videos that need a sign-in. On PipeWire systems, ALSA must reach PipeWire: install your distro's `pipewire-alsa`, or put this in `~/.asoundrc`:
+
+```
+pcm.!default { type pipewire }
+ctl.!default { type pipewire }
+```
+
+## Use
+
+`yt` opens Home. `yt lofi beats` opens a search, and `yt <link>` plays a video.
+
+### Keys
 
 | List | |
 |---|---|
@@ -80,7 +119,6 @@ browses without your account. `YT_GRAPHICS=none|direct|zlib|shm` overrides
 the terminal graphics detection and `YT_AUDIO_PERIOD` the audio period
 (default 4096 frames).
 
-`yt lofi beats` opens a search, `yt <link>` plays a video.
 
 ## Licence
 
