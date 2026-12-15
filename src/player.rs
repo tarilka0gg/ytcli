@@ -375,6 +375,10 @@ struct VideoFeed {
     done: Arc<AtomicBool>,
     /// A picture has arrived.
     got: Arc<AtomicBool>,
+    /// Pictures delivered so far.
+    count: Arc<AtomicU64>,
+    /// Start of the current rate check: when and at which count.
+    window: Option<(Instant, u64)>,
     /// Decoding on a GPU.
     hw: Option<Hw>,
     started: Instant,
@@ -392,6 +396,15 @@ pub enum Tick {
 /// Set once a hardware decoder failed to give a picture: skipped from then on.
 static VAAPI_BROKEN: AtomicBool = AtomicBool::new(false);
 static NVDEC_BROKEN: AtomicBool = AtomicBool::new(false);
+/// Source height a hardware decoder could not keep the frame rate at (the
+/// iGPU scaling 8K, say): skipped from that height up.
+static VAAPI_SLOW_AT: AtomicU32 = AtomicU32::new(u32::MAX);
+static NVDEC_SLOW_AT: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// YT_HWDEC names one decoder: keep it even when it is slow.
+fn hw_forced() -> bool {
+    matches!(std::env::var("YT_HWDEC").as_deref(), Ok("vaapi" | "nvdec"))
+}
 
 /// Where pictures are decoded.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -437,12 +450,15 @@ fn hw_decoder(stream: &Stream) -> Option<Hw> {
         _ if c.starts_with("hev1") || c.starts_with("hvc1") => "hevc",
         _ => return None,
     };
-    if force != Some("nvdec") && !VAAPI_BROKEN.load(Ordering::Relaxed)
+    let fast_enough = |slow_at: &AtomicU32| hw_forced() || stream.height < slow_at.load(Ordering::Relaxed);
+    if force != Some("nvdec") && !VAAPI_BROKEN.load(Ordering::Relaxed) && fast_enough(&VAAPI_SLOW_AT)
         && let Some(node) = igpu_node()
     {
         return Some(Hw::Vaapi(node));
     }
-    if force != Some("vaapi") && !NVDEC_BROKEN.load(Ordering::Relaxed) && Path::new("/dev/nvidia0").exists() {
+    if force != Some("vaapi") && !NVDEC_BROKEN.load(Ordering::Relaxed) && fast_enough(&NVDEC_SLOW_AT)
+        && Path::new("/dev/nvidia0").exists()
+    {
         return Some(Hw::Nvdec(match codec {
             "av1" => "av1_cuvid",
             "vp9" => "vp9_cuvid",
@@ -490,6 +506,8 @@ fn video_decoder(stream: &Stream, at: f64, size: (u32, u32)) -> Option<VideoFeed
     let done_writer = Arc::clone(&done);
     let got = Arc::new(AtomicBool::new(false));
     let got_writer = Arc::clone(&got);
+    let count = Arc::new(AtomicU64::new(0));
+    let count_writer = Arc::clone(&count);
     let start = if stream.live { 0.0 } else { at };
     let step = 1.0 / stream.fps;
     std::thread::spawn(move || {
@@ -502,13 +520,14 @@ fn video_decoder(stream: &Stream, at: f64, size: (u32, u32)) -> Option<VideoFeed
                 break;
             }
             got_writer.store(true, Ordering::Release);
+            count_writer.fetch_add(1, Ordering::Relaxed);
             if tx.send(Frame { pts: start + n as f64 * step, data, size: (w, h) }).is_err() {
                 return;
             }
         }
         done_writer.store(true, Ordering::Release);
     });
-    Some(VideoFeed { child, frames, pool, pending: VecDeque::new(), done, got, hw, started: Instant::now() })
+    Some(VideoFeed { child, frames, pool, pending: VecDeque::new(), done, got, count, window: None, hw, started: Instant::now() })
 }
 
 impl Drop for VideoFeed {
@@ -749,6 +768,34 @@ impl Playback {
             }
             self.video = video_decoder(&self.stream, clock, self.size);
             return Tick::Playing;
+        }
+        // a GPU decoder that cannot keep the frame rate (pictures are taken
+        // as they come, so a fast one delivers at the stream's rate): the
+        // next one, or software, from this source height up
+        let paused = self.paused();
+        if let Some(v) = &mut self.video
+            && let Some(hw) = v.hw
+            && !hw_forced()
+        {
+            let n = v.count.load(Ordering::Relaxed);
+            match v.window {
+                _ if paused || n == 0 => v.window = None,
+                None => v.window = Some((Instant::now(), n)),
+                Some((t0, n0)) if t0.elapsed() >= Duration::from_secs(3) => {
+                    let rate = (n - n0) as f64 / t0.elapsed().as_secs_f64();
+                    v.window = Some((Instant::now(), n));
+                    if rate < self.stream.fps * 0.85 {
+                        let slow_at = match hw {
+                            Hw::Vaapi(_) => &VAAPI_SLOW_AT,
+                            Hw::Nvdec(_) => &NVDEC_SLOW_AT,
+                        };
+                        slow_at.fetch_min(self.stream.height, Ordering::Relaxed);
+                        self.video = video_decoder(&self.stream, clock, self.size);
+                        return Tick::Playing;
+                    }
+                }
+                Some(_) => {}
+            }
         }
         let video_dead = self
             .video
