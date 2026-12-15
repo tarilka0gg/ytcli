@@ -12,8 +12,53 @@ use underlay::{Frame, Style};
 
 const WORKERS: usize = 6;
 const KEEP_ON_DISK: Duration = Duration::from_secs(14 * 24 * 3600);
-const DECODED_MAX: usize = 96;
-const RENDERED_MAX: usize = 160;
+/// Memory budgets: a screen of the grid needs ~15 pictures, the rest is for
+/// scrolling back. JPEGs reload from the disk cache, pictures redecode in a
+/// millisecond, drawings redraw in a few.
+const JPEG_BUDGET: usize = 6 << 20;
+const DECODED_BUDGET: usize = 8 << 20;
+const RENDERED_BUDGET: usize = 24 << 20;
+
+/// A cache that forgets its oldest entries past a byte budget.
+struct Budget<K, V> {
+    map: HashMap<K, (Arc<V>, usize)>,
+    order: VecDeque<K>,
+    bytes: usize,
+    max: usize,
+}
+
+impl<K: Clone + Eq + std::hash::Hash, V> Budget<K, V> {
+    fn new(max: usize) -> Budget<K, V> {
+        Budget { map: HashMap::new(), order: VecDeque::new(), bytes: 0, max }
+    }
+
+    fn get(&self, k: &K) -> Option<Arc<V>> {
+        self.map.get(k).map(|(v, _)| Arc::clone(v))
+    }
+
+    fn contains(&self, k: &K) -> bool {
+        self.map.contains_key(k)
+    }
+
+    /// Insert; returns the keys forgotten to make room.
+    fn insert(&mut self, k: K, v: Arc<V>, size: usize) -> Vec<K> {
+        if let Some((_, old)) = self.map.insert(k.clone(), (v, size)) {
+            self.bytes -= old;
+        } else {
+            self.order.push_back(k);
+        }
+        self.bytes += size;
+        let mut gone = Vec::new();
+        while self.bytes > self.max && self.order.len() > 1 {
+            let Some(old) = self.order.pop_front() else { break };
+            if let Some((_, n)) = self.map.remove(&old) {
+                self.bytes -= n;
+            }
+            gone.push(old);
+        }
+        gone
+    }
+}
 
 type Queue = Arc<(Mutex<VecDeque<String>>, Condvar)>;
 
@@ -28,13 +73,13 @@ struct RenderKey {
 }
 
 pub struct Thumbs {
-    jpeg: HashMap<String, Arc<Vec<u8>>>,
+    jpeg: Budget<String, Vec<u8>>,
     failed: HashSet<String>,
     asked: HashSet<String>,
     queue: Queue,
     results: Receiver<(String, Option<Vec<u8>>)>,
-    decoded: HashMap<String, Arc<RgbaImage>>,
-    rendered: HashMap<RenderKey, Arc<(Frame, bool)>>,
+    decoded: Budget<String, RgbaImage>,
+    rendered: Budget<RenderKey, (Frame, bool)>,
 }
 
 fn cache_dir() -> PathBuf {
@@ -102,13 +147,13 @@ impl Thumbs {
             std::thread::spawn(move || worker(c, q, t));
         }
         Thumbs {
-            jpeg: HashMap::new(),
+            jpeg: Budget::new(JPEG_BUDGET),
             failed: HashSet::new(),
             asked: HashSet::new(),
             queue,
             results,
-            decoded: HashMap::new(),
-            rendered: HashMap::new(),
+            decoded: Budget::new(DECODED_BUDGET),
+            rendered: Budget::new(RENDERED_BUDGET),
         }
     }
 
@@ -119,7 +164,7 @@ impl Thumbs {
         let mut added = false;
         let mut urgent = Vec::new();
         for id in ids {
-            if self.jpeg.contains_key(id) || self.failed.contains(id) || !valid_id(id) {
+            if self.jpeg.contains(&id.to_string()) || self.failed.contains(id) || !valid_id(id) {
                 continue;
             }
             if now {
@@ -149,7 +194,11 @@ impl Thumbs {
         while let Ok((id, bytes)) = self.results.try_recv() {
             match bytes {
                 Some(b) => {
-                    self.jpeg.insert(id.clone(), Arc::new(b));
+                    let n = b.len();
+                    // forgotten ones can be asked for again (from the disk cache)
+                    for old in self.jpeg.insert(id.clone(), Arc::new(b), n) {
+                        self.asked.remove(&old);
+                    }
                 }
                 None => {
                     self.failed.insert(id.clone());
@@ -161,15 +210,14 @@ impl Thumbs {
     }
 
     pub fn image(&mut self, id: &str) -> Option<Arc<RgbaImage>> {
-        if let Some(img) = self.decoded.get(id) {
-            return Some(Arc::clone(img));
+        let key = id.to_string();
+        if let Some(img) = self.decoded.get(&key) {
+            return Some(img);
         }
-        let bytes = self.jpeg.get(id)?;
-        let img = Arc::new(image::load_from_memory(bytes).ok()?.to_rgba8());
-        if self.decoded.len() >= DECODED_MAX {
-            self.decoded.clear();
-        }
-        self.decoded.insert(id.to_string(), Arc::clone(&img));
+        let bytes = self.jpeg.get(&key)?;
+        let img = Arc::new(image::load_from_memory(&bytes).ok()?.to_rgba8());
+        let n = img.as_raw().len();
+        self.decoded.insert(key, Arc::clone(&img), n);
         Some(img)
     }
 
@@ -184,14 +232,33 @@ impl Thumbs {
             cell,
         };
         if let Some(r) = self.rendered.get(&key) {
-            return Some(Arc::clone(r));
+            return Some(r);
         }
         let img = self.image(id)?;
         let r = Arc::new(crate::art(&img, style, cols, rows, cell, scale));
-        if self.rendered.len() >= RENDERED_MAX {
-            self.rendered.clear();
-        }
-        self.rendered.insert(key, Arc::clone(&r));
+        let layer = r.0.layer.as_ref().map_or(0, |l| l.as_raw().len());
+        let n = layer + r.0.cells.len() * std::mem::size_of::<underlay::Cell>();
+        self.rendered.insert(key, Arc::clone(&r), n);
         Some(r)
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn forgets_the_oldest_past_the_budget() {
+        let mut b: Budget<u32, u8> = Budget::new(10);
+        assert!(b.insert(1, Arc::new(0), 4).is_empty());
+        assert!(b.insert(2, Arc::new(0), 4).is_empty());
+        assert_eq!(b.insert(3, Arc::new(0), 4), vec![1]);
+        assert!(!b.contains(&1) && b.contains(&2) && b.contains(&3));
+        // replacing keeps one entry and counts the new size
+        assert!(b.insert(3, Arc::new(0), 6).is_empty());
+        assert_eq!(b.bytes, 10);
+        // one entry bigger than the budget is still kept
+        assert_eq!(b.insert(4, Arc::new(0), 50), vec![2, 3]);
+        assert!(b.get(&4).is_some());
     }
 }
