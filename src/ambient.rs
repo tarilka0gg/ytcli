@@ -61,28 +61,46 @@ fn mean(frame: &RgbaImage, x0: f32, y0: f32, x1: f32, y1: f32) -> [f32; 3] {
     sum.map(|s| s / n.max(1.0))
 }
 
-/// The glow picture for an `area` (pixels) with the video at `rect`.
-pub fn glow(frame: &RgbaImage, area: (f32, f32), rect: Rect) -> RgbaImage {
+/// The glow picture for an `area` (pixels) with the video at `rect`: the
+/// video's edge colours at full strength where they meet the video, fading
+/// smoothly across the bar. `previous` (same size) is blended in so the glow
+/// drifts instead of flickering.
+pub fn glow(frame: &RgbaImage, area: (f32, f32), rect: Rect, previous: Option<&RgbaImage>) -> RgbaImage {
     let h = ((WIDTH as f32 * area.1 / area.0.max(1.0)).round() as u32).clamp(4, 64);
     let (sx, sy) = (area.0 / WIDTH as f32, area.1 / h as f32);
-    // how far the glow reaches, in area pixels
-    let reach = (area.0.max(area.1) * 0.22).max(1.0);
-    RgbaImage::from_fn(WIDTH, h, |x, y| {
+    // fade across the bar the pixel sits in (whole bar, at least a little reach)
+    let bar_x = rect.x.max(area.0 * 0.04);
+    let bar_y = rect.y.max(area.1 * 0.04);
+    let mut img = RgbaImage::from_fn(WIDTH, h, |x, y| {
         let (px, py) = ((x as f32 + 0.5) * sx, (y as f32 + 0.5) * sy);
         let inside = px >= rect.x && px <= rect.x + rect.w && py >= rect.y && py <= rect.y + rect.h;
         if inside {
             return image::Rgba([0, 0, 0, 0]);
         }
-        // nearest point of the video and the colour around it
         let nx = px.clamp(rect.x, rect.x + rect.w);
         let ny = py.clamp(rect.y, rect.y + rect.h);
-        let dist = ((px - nx).powi(2) + (py - ny).powi(2)).sqrt();
+        let (dx, dy) = ((px - nx).abs() / bar_x, (py - ny).abs() / bar_y);
+        let t = (dx * dx + dy * dy).sqrt().min(1.0);
+        // smooth fade: 1 at the video edge, 0 at the screen edge
+        let fade = 1.0 - t * t * (3.0 - 2.0 * t);
         let (u, v) = ((nx - rect.x) / rect.w.max(1.0), (ny - rect.y) / rect.h.max(1.0));
-        let c = mean(frame, (u - 0.08).max(0.0), (v - 0.08).max(0.0), (u + 0.08).min(1.0), (v + 0.08).min(1.0));
-        let fade = (-dist / reach * 2.2).exp();
-        let a = (fade * 0.85 * 255.0) as u8;
-        image::Rgba([(c[0] * 0.8) as u8, (c[1] * 0.8) as u8, (c[2] * 0.8) as u8, a])
-    })
+        let r = 0.14;
+        let c = mean(frame, (u - r).max(0.0), (v - r).max(0.0), (u + r).min(1.0), (v + r).min(1.0));
+        // a little livelier, like YouTube's
+        let l = (c[0] + c[1] + c[2]) / 3.0;
+        let c = c.map(|v| (l + (v - l) * 1.35) * 1.1);
+        image::Rgba([c[0].clamp(0.0, 255.0) as u8, c[1].clamp(0.0, 255.0) as u8, c[2].clamp(0.0, 255.0) as u8, (fade * 255.0) as u8])
+    });
+    if let Some(prev) = previous
+        && prev.dimensions() == img.dimensions()
+    {
+        for (p, q) in img.pixels_mut().zip(prev.pixels()) {
+            for i in 0..4 {
+                p[i] = ((f32::from(p[i]) * 0.35) + (f32::from(q[i]) * 0.65)) as u8;
+            }
+        }
+    }
+    img
 }
 
 /// Escapes that put `img` under everything over `cols` x `rows` cells at the top left.
@@ -120,12 +138,12 @@ mod tests {
         let rect = video_rect((16, 9), area);
         assert!(rect.x > 200.0 && rect.y.abs() < 0.01);
         assert!(has_bars(rect, area, (10, 20)));
-        let g = glow(&frame, area, rect);
+        let g = glow(&frame, area, rect, None);
         let mid = g.get_pixel(g.width() / 2, g.height() / 2);
         assert_eq!(mid[3], 0);
-        let edge = g.get_pixel(1, g.height() / 2);
-        assert!(edge[3] > 0 && edge[0] > edge[1]);
         let near = g.get_pixel((rect.x / (1600.0 / 64.0)) as u32 - 1, g.height() / 2);
-        assert!(near[3] > edge[3]);
+        assert!(near[3] > 200 && near[0] > near[1]);
+        let far = g.get_pixel(0, g.height() / 2);
+        assert!(far[3] < near[3]);
     }
 }

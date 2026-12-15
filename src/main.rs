@@ -98,6 +98,7 @@ struct App {
     grid_cols: usize,
     ambient_shown: bool,
     ambient_at: Instant,
+    ambient_last: Option<RgbaImage>,
     /// Account picker: None closed, Some(empty) loading.
     accounts: Option<Vec<Account>>,
     account_sel: usize,
@@ -924,7 +925,9 @@ impl App {
                         let area = (f32::from(cols) * cw, f32::from(area_rows) * ch);
                         let rect = ambient::video_rect(img.dimensions(), area);
                         if ambient::has_bars(rect, area, self.cell) {
-                            ambient::place(out, &ambient::glow(img, area, rect), cols, area_rows);
+                            let g = ambient::glow(img, area, rect, self.ambient_last.as_ref());
+                            ambient::place(out, &g, cols, area_rows);
+                            self.ambient_last = Some(g);
                             self.ambient_shown = true;
                         } else if self.ambient_shown {
                             ambient::delete(out);
@@ -1139,6 +1142,7 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
         grid_cols: 1,
         ambient_shown: false,
         ambient_at: Instant::now(),
+        ambient_last: None,
         accounts: None,
         account_sel: 0,
         account_name: None,
