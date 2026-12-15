@@ -18,8 +18,6 @@ pub struct Config {
     pub account: u32,
     /// Home and the other tabs as a grid of tiles (else a list).
     pub grid: bool,
-    /// Glow of the video's colours in the bars around it.
-    pub ambient: bool,
     /// Browser profile folder or cookies.txt to sign in with (default: found automatically).
     pub cookies: Option<PathBuf>,
 }
@@ -33,7 +31,6 @@ impl Default for Config {
             scale: 2.0,
             account: 0,
             grid: true,
-            ambient: true,
             cookies: None,
         }
     }
@@ -72,7 +69,6 @@ impl Config {
                 "style" => c.style = Style::from_name(v).filter(|s| *s != Style::Image).unwrap_or(c.style),
                 "quality" => c.quality = v.parse().unwrap_or(c.quality),
                 "view" => c.grid = v != "list",
-                "ambient" => c.ambient = !matches!(v, "off" | "false" | "0"),
                 "account" => c.account = v.parse().unwrap_or(0),
                 "scale" => c.scale = v.parse::<f32>().map_or(c.scale, |x| x.clamp(1.0, 4.0)),
                 "cookies" if !v.is_empty() => c.cookies = Some(PathBuf::from(v)),
@@ -86,14 +82,13 @@ impl Config {
         let dir = dir();
         let _ = std::fs::create_dir_all(&dir);
         let text = format!(
-            "# ytcli settings\nvolume = {:.2}\nstyle = {}\nquality = {}\n# mini ASCII this many times finer than the terminal grid\nscale = {}\n# Google account of the browser login (a in the list picks one)\naccount = {}\n# grid or list\nview = {}\nambient = {}\n# browser profile folder or cookies.txt (empty: found automatically)\ncookies = {}\n",
+            "# ytcli settings\nvolume = {:.2}\nstyle = {}\nquality = {}\n# mini ASCII this many times finer than the terminal grid\nscale = {}\n# Google account of the browser login (a in the list picks one)\naccount = {}\n# grid or list\nview = {}\n# browser profile folder or cookies.txt (empty: found automatically)\ncookies = {}\n",
             self.volume,
             self.style.name(),
             self.quality,
             self.scale,
             self.account,
             if self.grid { "grid" } else { "list" },
-            if self.ambient { "on" } else { "off" },
             self.cookies.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
         );
         let _ = std::fs::write(dir.join("config"), text);

@@ -1,6 +1,5 @@
 //! yt: a light terminal YouTube player.
 
-mod ambient;
 mod config;
 mod cookies;
 mod player;
@@ -96,9 +95,6 @@ struct App {
     grid_kitty: HashMap<u32, Kitty>,
     grid_shown: Vec<u32>,
     grid_cols: usize,
-    ambient_shown: bool,
-    ambient_at: Instant,
-    ambient_last: Option<RgbaImage>,
     /// Account picker: None closed, Some(empty) loading.
     accounts: Option<Vec<Account>>,
     account_sel: usize,
@@ -427,10 +423,6 @@ impl App {
             }
             Key::Char('o') => open_in_browser(&video.url()),
             Key::Char('z') => self.next_scale(),
-            Key::Char('a') => {
-                self.config.ambient = !self.config.ambient;
-                self.say(if self.config.ambient { "ambient mode on" } else { "ambient mode off" });
-            }
             Key::Esc | Key::Char('b' | '\u{7f}') => self.show_list(),
             Key::Char('q' | 'x') => {
                 self.playing = None;
@@ -570,7 +562,7 @@ impl App {
         }
         let hints = match self.view {
             View::List => "enter play  v grid/list  / search  1-5 tabs  a account  w video  space pause  q quit",
-            View::Player => "space pause  ←→ 5s  ↑↓ 1m  +- vol  r quality  z size  g style  a ambient  esc list",
+            View::Player => "space pause  ←→ 5s  ↑↓ 1m  +- vol  r quality  z size  g style  esc list",
         };
         let hints_w = hints.width();
         if left.is_empty() {
@@ -618,10 +610,6 @@ impl App {
             None => "○ not signed in".to_string(),
         };
         let _ = write!(out, "\x1b[1;{}H{DIM}{account}\x1b[0m", cols.saturating_sub(account.width()));
-        if self.ambient_shown {
-            ambient::delete(out);
-            self.ambient_shown = false;
-        }
         self.visible.clear();
         if self.config.grid {
             self.draw_grid(out, size);
@@ -918,27 +906,6 @@ impl App {
                 if !fine {
                     frame.write_text(out, 0, 0);
                 }
-                // ambient glow in the bars, refreshed a few times a second
-                if self.config.ambient && self.video_kitty.is_some() {
-                    if full || self.ambient_at.elapsed() >= Duration::from_millis(120) {
-                        let (cw, ch) = (f32::from(self.cell.0), f32::from(self.cell.1));
-                        let area = (f32::from(cols) * cw, f32::from(area_rows) * ch);
-                        let rect = ambient::video_rect(img.dimensions(), area);
-                        if ambient::has_bars(rect, area, self.cell) {
-                            let g = ambient::glow(img, area, rect, self.ambient_last.as_ref());
-                            ambient::place(out, &g, cols, area_rows);
-                            self.ambient_last = Some(g);
-                            self.ambient_shown = true;
-                        } else if self.ambient_shown {
-                            ambient::delete(out);
-                            self.ambient_shown = false;
-                        }
-                        self.ambient_at = Instant::now();
-                    }
-                } else if self.ambient_shown {
-                    ambient::delete(out);
-                    self.ambient_shown = false;
-                }
             }
         } else if full {
             let msg = match &self.playing {
@@ -993,20 +960,18 @@ impl App {
             format!("{} / {}", now_secs(clock), now_secs(p.stream.duration))
         };
         let right = format!(
-            " {time}  vol {:.0}%  {DIM}r\x1b[0m {}p  {DIM}z\x1b[0m {}x  {DIM}g\x1b[0m {}  {DIM}a\x1b[0m {} ",
+            " {time}  vol {:.0}%  {DIM}r\x1b[0m {}p  {DIM}z\x1b[0m {}x  {DIM}g\x1b[0m {} ",
             self.config.volume * 100.0,
             p.stream.height,
             self.config.scale,
             self.config.style.name(),
-            if self.config.ambient { "ambient" } else { "no ambient" },
         );
         let right_w = format!(
-            " {time}  vol {:.0}%  r {}p  z {}x  g {}  a {} ",
+            " {time}  vol {:.0}%  r {}p  z {}x  g {} ",
             self.config.volume * 100.0,
             p.stream.height,
             self.config.scale,
             self.config.style.name(),
-            if self.config.ambient { "ambient" } else { "no ambient" },
         )
         .width();
         let title_w = (cols / 3).max(10);
@@ -1140,9 +1105,6 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
         grid_kitty: HashMap::new(),
         grid_shown: Vec::new(),
         grid_cols: 1,
-        ambient_shown: false,
-        ambient_at: Instant::now(),
-        ambient_last: None,
         accounts: None,
         account_sel: 0,
         account_name: None,
