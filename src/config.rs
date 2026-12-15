@@ -4,6 +4,41 @@ use std::path::PathBuf;
 use underlay::Style;
 
 pub const QUALITIES: [u32; 7] = [360, 480, 720, 1080, 1440, 2160, 4320];
+
+/// The art styles yt offers: the mini family. Others saved earlier load as
+/// the first.
+pub const STYLES: [Style; 3] = [Style::OverMini, Style::EdgeMini, Style::Mini];
+
+/// What happens when a video finishes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtEnd {
+    /// The next video of the list it was started from.
+    Next,
+    Repeat,
+    Stop,
+}
+
+impl AtEnd {
+    pub fn name(self) -> &'static str {
+        match self {
+            AtEnd::Next => "next",
+            AtEnd::Repeat => "repeat",
+            AtEnd::Stop => "stop",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<AtEnd> {
+        [AtEnd::Next, AtEnd::Repeat, AtEnd::Stop].into_iter().find(|a| a.name() == s)
+    }
+
+    pub fn cycle(self) -> AtEnd {
+        match self {
+            AtEnd::Next => AtEnd::Repeat,
+            AtEnd::Repeat => AtEnd::Stop,
+            AtEnd::Stop => AtEnd::Next,
+        }
+    }
+}
 /// How much finer than the terminal grid the mini ASCII is drawn.
 pub const SCALES: [f32; 4] = [1.0, 1.5, 2.0, 3.0];
 
@@ -11,6 +46,7 @@ pub const SCALES: [f32; 4] = [1.0, 1.5, 2.0, 3.0];
 pub struct Config {
     pub volume: f32,
     pub style: Style,
+    pub at_end: AtEnd,
     /// Tallest video yt-dlp may pick.
     pub quality: u32,
     pub scale: f32,
@@ -27,6 +63,7 @@ impl Default for Config {
         Config {
             volume: 0.8,
             style: Style::OverMini,
+            at_end: AtEnd::Next,
             quality: 720,
             scale: 2.0,
             account: 0,
@@ -44,15 +81,11 @@ pub fn dir() -> PathBuf {
         .join("ytcli")
 }
 
-/// The next underlay style, skipping the plain picture: video is always drawn as art.
+/// The next of [`STYLES`].
 pub fn step_style(style: Style, forward: bool) -> Style {
-    let mut s = style;
-    loop {
-        s = if forward { s.next() } else { s.previous() };
-        if s != Style::Image {
-            return s;
-        }
-    }
+    let n = STYLES.len();
+    let i = STYLES.iter().position(|s| *s == style).unwrap_or(0);
+    STYLES[if forward { (i + 1) % n } else { (i + n - 1) % n }]
 }
 
 impl Config {
@@ -66,7 +99,8 @@ impl Config {
             let v = v.trim();
             match k.trim() {
                 "volume" => c.volume = v.parse::<f32>().map_or(c.volume, |x| x.clamp(0.0, 1.0)),
-                "style" => c.style = Style::from_name(v).filter(|s| *s != Style::Image).unwrap_or(c.style),
+                "style" => c.style = Style::from_name(v).filter(|s| STYLES.contains(s)).unwrap_or(c.style),
+                "at_end" => c.at_end = AtEnd::from_name(v).unwrap_or(c.at_end),
                 "quality" => c.quality = v.parse().unwrap_or(c.quality),
                 "view" => c.grid = v != "list",
                 "account" => c.account = v.parse().unwrap_or(0),
@@ -82,9 +116,10 @@ impl Config {
         let dir = dir();
         let _ = std::fs::create_dir_all(&dir);
         let text = format!(
-            "# ytcli settings\nvolume = {:.2}\nstyle = {}\nquality = {}\n# mini ASCII this many times finer than the terminal grid\nscale = {}\n# Google account of the browser login (a in the list picks one)\naccount = {}\n# grid or list\nview = {}\n# browser profile folder or cookies.txt (empty: found automatically)\ncookies = {}\n",
+            "# ytcli settings\nvolume = {:.2}\nstyle = {}\n# when a video finishes: next, repeat or stop\nat_end = {}\nquality = {}\n# mini ASCII this many times finer than the terminal grid\nscale = {}\n# Google account of the browser login (a in the list picks one)\naccount = {}\n# grid or list\nview = {}\n# browser profile folder or cookies.txt (empty: found automatically)\ncookies = {}\n",
             self.volume,
             self.style.name(),
+            self.at_end.name(),
             self.quality,
             self.scale,
             self.account,
@@ -92,5 +127,31 @@ impl Config {
             self.cookies.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
         );
         let _ = std::fs::write(dir.join("config"), text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn styles_cycle_within_the_mini_family() {
+        let mut s = Style::OverMini;
+        for _ in 0..STYLES.len() {
+            s = step_style(s, true);
+            assert!(STYLES.contains(&s));
+        }
+        assert_eq!(s, Style::OverMini);
+        assert_eq!(step_style(Style::OverMini, false), Style::Mini);
+        // a removed style saved earlier steps into the family
+        assert!(STYLES.contains(&step_style(Style::Braille, true)));
+    }
+
+    #[test]
+    fn at_end_names_round_trip_and_cycle() {
+        for a in [AtEnd::Next, AtEnd::Repeat, AtEnd::Stop] {
+            assert_eq!(AtEnd::from_name(a.name()), Some(a));
+        }
+        assert_eq!(AtEnd::Next.cycle().cycle().cycle(), AtEnd::Next);
     }
 }

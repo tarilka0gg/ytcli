@@ -14,7 +14,7 @@ drawn by [underlay](https://github.com/tarilka0gg/underlay).
   arrives and stay cached in `~/.cache/ytcli/thumbs` for two weeks.
 - **Light:** video is drawn with underlay (over-mini: letters over a half-size
   ASCII layer, like mcli), decoded straight at the size of its sample grid;
-  `g` switches between underlay's styles. The picture goes
+  `g` switches between the mini styles (over-mini, edge-mini, mini). The picture goes
   to the terminal through shared memory and the
   terminal scales it, so `yt` itself uses ~3 % of one core at 720p. ffmpeg
   decodes H.264 with a few threads (~7 %).
@@ -46,15 +46,17 @@ Needs `yt-dlp` and `ffmpeg`.
 | `←`/`→` | 5 s back / forward |
 | `↓`/`↑` | 1 min back / forward |
 | `+`/`-`, `m` | volume, mute |
-| `g`/`G` | underlay style (mini ASCII, Braille, letters, half blocks…) |
+| `g`/`G` | style: over-mini / edge-mini / mini |
+| `e` | when it finishes: play the next video of the list / repeat / stop |
 | `z` | ASCII size: 1x / 1.5x / 2x / 3x finer than the terminal grid |
-| `r` | quality: up to 360p / 480p / 720p / 1080p |
+| `r` | quality: up to 360p … 4320p |
 | `esc` | back to the list, sound keeps playing |
 | `q` | stop |
 
 ## Settings
 
-`~/.config/ytcli/config` keeps volume, style, quality, and `cookies =`, which
+`~/.config/ytcli/config` keeps volume, style, `at_end` (next, repeat or
+stop), quality, and `cookies =`, which
 points at a browser profile folder or a cookies.txt when the automatic choice
 is wrong. `yt --cookies PATH` does the same for one run and `--no-login`
 browses without your account. `YT_GRAPHICS=none|direct|zlib|shm` overrides

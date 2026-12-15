@@ -114,6 +114,8 @@ struct App {
     /// Streams resolved lately (video id, quality, stream), newest last:
     /// playing one again needs no yt-dlp while its URLs are good.
     streams: Vec<(String, u32, player::Stream)>,
+    /// Tab the playing video was started from, for "next" at its end.
+    from_tab: Option<usize>,
     cookie_file: Option<PathBuf>,
     muted_from: Option<f32>,
     dirty: bool,
@@ -455,6 +457,7 @@ impl App {
                 self.play(video, at);
             }
             Key::Char('o') => open_in_browser(&video.url()),
+            Key::Char('e') => self.cycle_at_end(),
             Key::Char('z') => self.next_scale(),
             Key::Esc | Key::Char('b' | '\u{7f}') => self.show_list(),
             Key::Char('q' | 'x') => {
@@ -496,6 +499,7 @@ impl App {
                     if self.playing.as_ref().is_some_and(|(p, _)| p.id == v.id) {
                         self.show_player();
                     } else {
+                        self.from_tab = Some(self.tab);
                         self.play(v, 0.0);
                     }
                 }
@@ -505,6 +509,7 @@ impl App {
                 self.say(if self.config.grid { "grid view" } else { "list view" });
             }
             Key::Char('w') => self.show_player(),
+            Key::Char('e') => self.cycle_at_end(),
             Key::Char('z') => self.next_scale(),
             Key::Char(' ') => {
                 if let Some((_, p)) = &mut self.playing {
@@ -578,6 +583,46 @@ impl App {
 
     // ------------------------------------------------------------ drawing
 
+    fn cycle_at_end(&mut self) {
+        self.config.at_end = self.config.at_end.cycle();
+        self.say(match self.config.at_end {
+            config::AtEnd::Next => "when finished: play the next video",
+            config::AtEnd::Repeat => "when finished: play it again",
+            config::AtEnd::Stop => "when finished: stop",
+        });
+    }
+
+    /// The video after `id` in the tab it was started from.
+    fn next_after(&mut self, id: &str) -> Option<Video> {
+        let t = self.tabs.get_mut(self.from_tab?)?;
+        let i = t.videos.iter().position(|v| v.id == id)?;
+        let next = t.videos.get(i + 1)?.clone();
+        t.selected = i + 1;
+        Some(next)
+    }
+
+    fn finished(&mut self) {
+        let Some((video, _)) = self.playing.take() else { return };
+        self.last_frame = None;
+        match self.config.at_end {
+            config::AtEnd::Repeat => self.play(video, 0.0),
+            config::AtEnd::Next => match self.next_after(&video.id) {
+                Some(next) => {
+                    self.say(format!("next: {}", next.title));
+                    self.play(next, 0.0);
+                }
+                None => {
+                    self.view = View::List;
+                    self.say("finished, end of the list");
+                }
+            },
+            config::AtEnd::Stop => {
+                self.view = View::List;
+                self.say("finished");
+            }
+        }
+    }
+
     fn status_line(&self, cols: usize) -> String {
         if let Some(input) = &self.input {
             return format!("\x1b[0m Search: {input}\x1b[7m \x1b[0m{}", " ".repeat(cols.saturating_sub(input.width() + 10)));
@@ -592,11 +637,16 @@ impl App {
         } else if let Some((v, p)) = &self.playing {
             let icon = if p.paused() { "❚❚" } else { "▶" };
             let total = if p.stream.live { "live".into() } else { now_secs(p.stream.duration) };
-            left = format!("{icon} {}  {} / {}", v.title, now_secs(p.clock()), total);
+            let then = match self.config.at_end {
+                config::AtEnd::Next => "  [next]",
+                config::AtEnd::Repeat => "  [repeat]",
+                config::AtEnd::Stop => "",
+            };
+            left = format!("{icon} {}  {} / {}{then}", v.title, now_secs(p.clock()), total);
         }
         let hints = match self.view {
-            View::List => "enter play  v grid/list  / search  1-5 tabs  a account  w video  space pause  q quit",
-            View::Player => "space pause  ←→ 5s  ↑↓ 1m  +- vol  r quality  z size  g style  esc list",
+            View::List => "enter play  v grid/list  / search  1-5 tabs  a account  w video  space pause  e at end  q quit",
+            View::Player => "space pause  ←→ 5s  ↑↓ 1m  +- vol  r quality  z size  g style  e at end  esc list",
         };
         let hints_w = hints.width();
         if left.is_empty() {
@@ -1219,6 +1269,7 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
         last_frame: None,
         refetched: (String::new(), 0),
         streams: Vec::new(),
+        from_tab: None,
         cookie_file,
         muted_from: None,
         dirty: true,
@@ -1279,10 +1330,7 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
             }
         }
         if tick == player::Tick::Ended {
-            app.playing = None;
-            app.last_frame = None;
-            app.view = View::List;
-            app.say("finished");
+            app.finished();
         }
         if app.view != last_view {
             last_view = app.view;
