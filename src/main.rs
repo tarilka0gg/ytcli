@@ -111,6 +111,9 @@ struct App {
     last_frame: Option<player::Frame>,
     /// Video id and how often its URLs were fetched again after a refusal.
     refetched: (String, u32),
+    /// Streams resolved lately (video id, quality, stream), newest last:
+    /// playing one again needs no yt-dlp while its URLs are good.
+    streams: Vec<(String, u32, player::Stream)>,
     cookie_file: Option<PathBuf>,
     muted_from: Option<f32>,
     dirty: bool,
@@ -214,6 +217,15 @@ impl App {
     fn play(&mut self, video: Video, at: f64) {
         self.resolving = Some((video.id.clone(), video.title.clone()));
         let (tx, quality) = (self.tx.clone(), self.config.quality);
+        // resolved before and good for 10 more minutes at least: no yt-dlp
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        self.streams.retain(|(_, _, s)| s.expires().is_some_and(|e| e > now + 600));
+        if let Some((_, _, s)) = self.streams.iter().find(|(id, q, _)| *id == video.id && *q == quality) {
+            let _ = tx.send(Msg::Resolved { video, at, result: Ok(Box::new(s.clone())) });
+            termio::wake();
+            self.dirty = true;
+            return;
+        }
         let jar = self.client.jar().cloned();
         let cookie_file = self.cookie_file.clone();
         std::thread::spawn(move || {
@@ -288,6 +300,13 @@ impl App {
                 match result {
                     Ok(stream) => {
                         self.playing = None;
+                        let quality = self.config.quality;
+                        if stream.expires().is_some() && !self.streams.iter().any(|(id, q, _)| *id == video.id && *q == quality) {
+                            self.streams.push((video.id.clone(), quality, (*stream).clone()));
+                            if self.streams.len() > 8 {
+                                self.streams.remove(0);
+                            }
+                        }
                         if video.title.is_empty() || video.title == video.id {
                             video.title = stream.title.clone();
                             video.channel = stream.channel.clone();
@@ -1190,6 +1209,7 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
         video_text: false,
         last_frame: None,
         refetched: (String::new(), 0),
+        streams: Vec::new(),
         cookie_file,
         muted_from: None,
         dirty: true,
@@ -1236,6 +1256,7 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
             // URLs expire (hours of pause) or come back 403 now and then: ask
             // yt-dlp for fresh ones at the same spot, twice at most per video
             let tries = if app.refetched.0 == video.id { app.refetched.1 + 1 } else { 1 };
+            app.streams.retain(|(id, _, _)| *id != video.id);
             app.refetched = (video.id.clone(), tries);
             app.last_frame = None;
             if tries <= 2 {

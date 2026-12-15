@@ -33,6 +33,24 @@ pub struct Stream {
     pub channel: String,
 }
 
+impl Stream {
+    /// When the stream URLs stop working (YouTube's `expire=`, Unix seconds),
+    /// the earliest of picture and sound; None when they do not say.
+    pub fn expires(&self) -> Option<u64> {
+        let of = |url: &str| {
+            let at = url.find("expire=").or_else(|| url.find("/expire/"))?;
+            let digits = url[at..].trim_start_matches("expire=").trim_start_matches("/expire/");
+            let end = digits.find(|c: char| !c.is_ascii_digit()).unwrap_or(digits.len());
+            digits[..end].parse::<u64>().ok()
+        };
+        let audio = of(&self.audio)?;
+        match self.video.as_deref() {
+            Some(v) => Some(audio.min(of(v)?)),
+            None => Some(audio),
+        }
+    }
+}
+
 /// yt-dlp's format choice: H.264 first (cheapest to decode), no taller than
 /// `quality`, with the best audio. Above 1080p YouTube has no H.264, so there
 /// the tallest picture wins (VP9 or AV1, decoded on NVDEC when present).
@@ -870,5 +888,29 @@ mod tests {
         f64_store(&sh.frozen, 3.0);
         sh.paused.store(true, Ordering::Release);
         assert_eq!(sh.clock(), 3.0);
+    }
+
+    #[test]
+    fn stream_expiry_is_the_earliest_url_expiry() {
+        let mut s = Stream {
+            video: None,
+            audio: String::new(),
+            width: 0,
+            height: 0,
+            vcodec: String::new(),
+            fps: 30.0,
+            duration: 0.0,
+            live: false,
+            user_agent: None,
+            title: String::new(),
+            channel: String::new(),
+        };
+        s.audio = "https://r1.googlevideo.com/videoplayback?expire=1800000000&ei=x".into();
+        s.video = Some("https://r1.googlevideo.com/videoplayback?ei=y&expire=1700000000".into());
+        assert_eq!(s.expires(), Some(1_700_000_000));
+        s.video = Some("https://manifest.googlevideo.com/api/manifest/hls/expire/1750000000/ei/z".into());
+        assert_eq!(s.expires(), Some(1_750_000_000));
+        s.video = Some("https://example.com/no-expiry".into());
+        assert_eq!(s.expires(), None);
     }
 }
