@@ -516,7 +516,7 @@ fn video_decoder(stream: &Stream, at: f64, size: (u32, u32)) -> Option<VideoFeed
     let filter = match hw {
         // NV12 on the GPU needs even sizes: scale there to the even size above,
         // download, cut the odd column/row off on the CPU
-        Some(Hw::Vaapi(_)) => format!("scale_vaapi=w={}:h={}:format=nv12,hwdownload,format=nv12,crop={w}:{h}:0:0", w + w % 2, h + h % 2),
+        Some(Hw::Vaapi(_)) => format!("scale_vaapi=w={}:h={}:format=nv12,hwdownload,format=nv12,crop={w}:{h}:0:0:exact=1", w + w % 2, h + h % 2),
         _ => format!("scale={w}:{h}:out_color_matrix=bt709:out_range=tv"),
     };
     cmd.args(["-an", "-sn", "-threads", "1", "-filter_threads", scalers, "-r", &fps, "-fps_mode", "cfr", "-vf", &filter, "-pix_fmt", "yuv420p", "-avioflags", "direct", "-f", "rawvideo", "-"]);
