@@ -9,7 +9,9 @@ drawn by [underlay](https://github.com/tarilka0gg/underlay).
   Firefox-family browser you're signed in with (Zen, Firefox, LibreWolf,
   Floorp, Waterfox) at every start and keeps no copy. For other browsers,
   export a Netscape `cookies.txt` to `~/.config/ytcli/cookies.txt`.
-- **Tabs:** Home, Subscriptions, Search, History, Watch later.
+- **Tabs:** Home, Subscriptions, Search, History, Watch later, as a grid of
+  tiles or a list (`v`). Thumbnails load in parallel as soon as a page
+  arrives and stay cached in `~/.cache/ytcli/thumbs` for two weeks.
 - **Light:** video is drawn with underlay (over-mini: letters over a half-size
   ASCII layer, like mcli), decoded straight at the size of its sample grid;
   `g` switches between underlay's styles. The picture goes
@@ -17,7 +19,7 @@ drawn by [underlay](https://github.com/tarilka0gg/underlay).
   terminal scales it, so `yt` itself uses ~3 % of one core at 720p. ffmpeg
   decodes H.264 with a few threads (~7 %).
 - **Sound in the background:** leave the video with Esc and it keeps playing
-  as audio while you browse; `v` brings the picture back.
+  as audio while you browse; `w` brings the picture back.
 
 Needs `yt-dlp` and `ffmpeg`.
 
@@ -26,11 +28,12 @@ Needs `yt-dlp` and `ffmpeg`.
 | List | |
 |---|---|
 | `enter` | play (or return to the playing video) |
+| `v` | grid of tiles / list |
 | `/` | search |
 | `1`–`5`, `tab` | tabs |
-| `j`/`k`, `↑`/`↓`, `g`/`G`, `ctrl-d`/`ctrl-u` | move |
+| arrows, `hjkl`, `g`/`G`, `ctrl-d`/`ctrl-u` | move |
 | `space` | pause / resume what's playing |
-| `v` | back to the video |
+| `w` | back to the video |
 | `x` | stop |
 | `a` | pick the Google account (when the browser login holds several) |
 | `r` | reload the tab |
@@ -46,6 +49,7 @@ Needs `yt-dlp` and `ffmpeg`.
 | `g`/`G` | underlay style (mini ASCII, Braille, letters, half blocks…) |
 | `z` | ASCII size: 1x / 1.5x / 2x / 3x finer than the terminal grid |
 | `r` | quality: up to 360p / 480p / 720p / 1080p |
+| `a` | ambient mode: the bars around the video glow with its colours |
 | `esc` | back to the list, sound keeps playing |
 | `q` | stop |
 

@@ -1,18 +1,19 @@
 //! yt: a light terminal YouTube player.
 
+mod ambient;
 mod config;
 mod cookies;
 mod player;
 mod termio;
+mod thumbs;
 mod yt;
 
 use config::{Config, QUALITIES};
 use image::RgbaImage;
 use player::{Playback, Stream};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 use underlay::kitty::Kitty;
@@ -37,10 +38,6 @@ enum Msg {
         page: Result<Page, String>,
     },
     Accounts(Vec<Account>),
-    Thumb {
-        id: String,
-        image: Option<Arc<RgbaImage>>,
-    },
     Resolved {
         video: Video,
         at: f64,
@@ -91,8 +88,16 @@ struct App {
     rx: Receiver<Msg>,
     playing: Option<(Video, Playback)>,
     resolving: Option<(String, String)>,
-    thumbs: HashMap<String, Option<Arc<RgbaImage>>>,
-    thumb_asked: Option<(String, Instant)>,
+    thumbs: thumbs::Thumbs,
+    /// Ids on screen now (a thumbnail arriving for one of them redraws).
+    visible: HashSet<String>,
+    transfer: Option<underlay::kitty::Transfer>,
+    /// One image slot per grid tile.
+    grid_kitty: HashMap<u32, Kitty>,
+    grid_shown: Vec<u32>,
+    grid_cols: usize,
+    ambient_shown: bool,
+    ambient_at: Instant,
     /// Account picker: None closed, Some(empty) loading.
     accounts: Option<Vec<Account>>,
     account_sel: usize,
@@ -224,43 +229,6 @@ impl App {
         self.dirty = true;
     }
 
-    fn want_thumb(&mut self) {
-        let Some(v) = self.tabs[self.tab].videos.get(self.tabs[self.tab].selected) else {
-            return;
-        };
-        if self.thumbs.contains_key(&v.id) {
-            return;
-        }
-        if self.thumb_asked.as_ref().is_some_and(|(id, _)| *id == v.id) {
-            return;
-        }
-        self.thumb_asked = Some((v.id.clone(), Instant::now()));
-    }
-
-    /// Fetch the asked thumbnail once the selection stayed on it briefly.
-    fn fetch_thumb(&mut self) {
-        let Some((id, at)) = self.thumb_asked.clone() else { return };
-        if at.elapsed() < Duration::from_millis(120) || self.thumbs.contains_key(&id) {
-            return;
-        }
-        self.thumb_asked = None;
-        self.thumbs.insert(id.clone(), None);
-        if self.thumbs.len() > 200 {
-            let keep = id.clone();
-            self.thumbs.retain(|k, _| *k == keep);
-        }
-        let (client, tx) = (self.client.clone(), self.tx.clone());
-        let url = Video { id: id.clone(), ..Video::default() }.thumbnail();
-        std::thread::spawn(move || {
-            let image = client
-                .get_bytes(&url)
-                .ok()
-                .and_then(|b| image::load_from_memory(&b).ok())
-                .map(|i| Arc::new(i.to_rgba8()));
-            let _ = tx.send(Msg::Thumb { id, image });
-        });
-    }
-
     fn handle(&mut self, msg: Msg) {
         match msg {
             Msg::Page { tab, feed, more, page } => {
@@ -293,9 +261,8 @@ impl App {
                     }
                     Err(e) => t.error = Some(e),
                 }
-                if tab == self.tab {
-                    self.want_thumb();
-                }
+                let ids: Vec<String> = self.tabs[tab].videos.iter().map(|v| v.id.clone()).collect();
+                self.thumbs.want(ids.iter().map(String::as_str), false);
             }
             Msg::Accounts(list) => {
                 if let Some(a) = list.iter().find(|a| a.slot == self.client.account()) {
@@ -310,9 +277,6 @@ impl App {
                         self.accounts = Some(list);
                     }
                 }
-            }
-            Msg::Thumb { id, image } => {
-                self.thumbs.insert(id, image);
             }
             Msg::Resolved { mut video, at, result } => {
                 if self.resolving.as_ref().map(|(id, _)| id) != Some(&video.id) {
@@ -462,6 +426,10 @@ impl App {
             }
             Key::Char('o') => open_in_browser(&video.url()),
             Key::Char('z') => self.next_scale(),
+            Key::Char('a') => {
+                self.config.ambient = !self.config.ambient;
+                self.say(if self.config.ambient { "ambient mode on" } else { "ambient mode off" });
+            }
             Key::Esc | Key::Char('b' | '\u{7f}') => self.show_list(),
             Key::Char('q' | 'x') => {
                 self.playing = None;
@@ -473,7 +441,8 @@ impl App {
     }
 
     fn list_key(&mut self, key: Key) {
-        let rows_per_page = 8;
+        let (grid, step) = if self.config.grid { (true, self.grid_cols.max(1)) } else { (false, 1) };
+        let rows_per_page = if grid { step * 2 } else { 8 };
         let t = &mut self.tabs[self.tab];
         let len = t.videos.len();
         match key {
@@ -482,8 +451,10 @@ impl App {
             Key::Char(c @ '1'..='5') => self.switch_tab(c as usize - '1' as usize),
             Key::Tab => self.switch_tab((self.tab + 1) % TAB_NAMES.len()),
             Key::BackTab => self.switch_tab((self.tab + TAB_NAMES.len() - 1) % TAB_NAMES.len()),
-            Key::Down | Key::Char('j') => t.selected = (t.selected + 1).min(len.saturating_sub(1)),
-            Key::Up | Key::Char('k') => t.selected = t.selected.saturating_sub(1),
+            Key::Down | Key::Char('j') => t.selected = (t.selected + step).min(len.saturating_sub(1)),
+            Key::Up | Key::Char('k') => t.selected = t.selected.saturating_sub(step),
+            Key::Right | Key::Char('l') if grid => t.selected = (t.selected + 1).min(len.saturating_sub(1)),
+            Key::Left | Key::Char('h') if grid => t.selected = t.selected.saturating_sub(1),
             Key::Char('\u{4}') => t.selected = (t.selected + rows_per_page).min(len.saturating_sub(1)),
             Key::Char('\u{15}') => t.selected = t.selected.saturating_sub(rows_per_page),
             Key::Char('g') => t.selected = 0,
@@ -503,7 +474,11 @@ impl App {
                     }
                 }
             }
-            Key::Char('v') => self.show_player(),
+            Key::Char('v') => {
+                self.config.grid = !self.config.grid;
+                self.say(if self.config.grid { "grid view" } else { "list view" });
+            }
+            Key::Char('w') => self.show_player(),
             Key::Char('z') => self.next_scale(),
             Key::Char(' ') => {
                 if let Some((_, p)) = &mut self.playing {
@@ -522,11 +497,10 @@ impl App {
             _ => {}
         }
         let t = &self.tabs[self.tab];
-        if t.selected + 5 >= t.videos.len() && t.next.is_some() {
+        if t.selected + 5.max(step * 3) >= t.videos.len() && t.next.is_some() {
             let tab = self.tab;
             self.load(tab, true);
         }
-        self.want_thumb();
     }
 
     fn fetch_accounts(&self) {
@@ -573,7 +547,6 @@ impl App {
         } else if !self.tabs[tab].loaded {
             self.load(tab, false);
         }
-        self.want_thumb();
     }
 
     // ------------------------------------------------------------ drawing
@@ -595,8 +568,8 @@ impl App {
             left = format!("{icon} {}  {} / {}", v.title, now_secs(p.clock()), total);
         }
         let hints = match self.view {
-            View::List => "enter play  / search  1-5 tabs  a account  v video  space pause  q quit",
-            View::Player => "space pause  ←→ 5s  ↑↓ 1m  +- vol  g style  z size  r quality  esc list  q stop",
+            View::List => "enter play  v grid/list  / search  1-5 tabs  a account  w video  space pause  q quit",
+            View::Player => "space pause  ←→ 5s  ↑↓ 1m  +- vol  r quality  z size  g style  a ambient  esc list",
         };
         let hints_w = hints.width();
         if left.is_empty() {
@@ -611,7 +584,7 @@ impl App {
     }
 
     fn draw_list(&mut self, out: &mut Vec<u8>, size: term::Size) {
-        let (cols, rows) = (usize::from(size.cols), usize::from(size.rows));
+        let (cols, _rows) = (usize::from(size.cols), usize::from(size.rows));
         if let Some(k) = &self.video_kitty
             && self.video_shown
         {
@@ -644,6 +617,131 @@ impl App {
             None => "○ not signed in".to_string(),
         };
         let _ = write!(out, "\x1b[1;{}H{DIM}{account}\x1b[0m", cols.saturating_sub(account.width()));
+        if self.ambient_shown {
+            ambient::delete(out);
+            self.ambient_shown = false;
+        }
+        self.visible.clear();
+        if self.config.grid {
+            self.draw_grid(out, size);
+        } else {
+            self.clear_grid(out);
+            self.draw_rows(out, size);
+        }
+        self.draw_overlays(out, size);
+    }
+
+    fn clear_grid(&mut self, out: &mut Vec<u8>) {
+        for slot in self.grid_shown.drain(..) {
+            if let Some(k) = self.grid_kitty.get(&slot) {
+                k.delete(out);
+            }
+        }
+    }
+
+    fn draw_grid(&mut self, out: &mut Vec<u8>, size: term::Size) {
+        let (cols, rows) = (usize::from(size.cols), usize::from(size.rows));
+        if self.thumb_shown
+            && let Some(k) = &self.thumb_kitty
+        {
+            k.delete(out);
+            self.thumb_shown = false;
+        }
+        let gap = 2;
+        let ncols = ((cols + gap) / (28 + gap)).clamp(1, 6);
+        let tile_w = (cols.saturating_sub(gap * (ncols - 1)) / ncols).max(8);
+        let (cw, ch) = (f32::from(self.cell.0), f32::from(self.cell.1));
+        let thumb_h = ((tile_w as f32 * cw * 9.0 / 16.0) / ch).round().max(2.0) as usize;
+        let tile_h = thumb_h + 4;
+        let vis_rows = (rows.saturating_sub(3) / tile_h).max(1);
+        self.grid_cols = ncols;
+        let style = if self.transfer.is_some() { self.config.style } else { self.config.style.fallback() };
+        let playing_id = self.playing.as_ref().map(|(v, _)| v.id.clone());
+        let t = &mut self.tabs[self.tab];
+        let sel_row = t.selected / ncols;
+        if sel_row < t.scroll {
+            t.scroll = sel_row;
+        }
+        if sel_row >= t.scroll + vis_rows {
+            t.scroll = sel_row + 1 - vis_rows;
+        }
+        if t.videos.is_empty() {
+            let msg = if t.loading {
+                "loading…".to_string()
+            } else if let Some(e) = &t.error {
+                e.clone()
+            } else if matches!(&t.feed, Feed::Search(q) if q.is_empty()) {
+                "Press / to search".into()
+            } else {
+                String::new()
+            };
+            for (i, line) in wrap(&msg, cols.saturating_sub(4), 4).iter().enumerate() {
+                let _ = write!(out, "\x1b[{};3H{DIM}{line}\x1b[0m", 3 + i);
+            }
+        }
+        let first = t.scroll * ncols;
+        let shown: Vec<Video> = t.videos.iter().skip(first).take(ncols * vis_rows).cloned().collect();
+        // the next screen too, so scrolling finds them ready
+        let ahead: Vec<String> = t.videos.iter().skip(first).take(ncols * vis_rows * 2).map(|v| v.id.clone()).collect();
+        let (selected, loading_more) = (t.selected, t.loading && !t.videos.is_empty());
+        self.thumbs.want(ahead.iter().map(String::as_str), true);
+        let mut used = Vec::new();
+        for (i, v) in shown.iter().enumerate() {
+            let (x, y) = ((i % ncols) * (tile_w + gap), 2 + (i / ncols) * tile_h);
+            self.visible.insert(v.id.clone());
+            match self.thumbs.render(&v.id, style, tile_w as u16, thumb_h as u16, self.cell, self.config.scale) {
+                Some(r) => {
+                    let (frame, fine) = (&r.0, r.1);
+                    if let (Some(layer), Some(tr)) = (&frame.layer, self.transfer) {
+                        let slot = 10 + i as u32;
+                        let k = self.grid_kitty.entry(slot).or_insert_with(|| Kitty::new(tr, slot));
+                        let (lc, lr) = if fine { (tile_w as u16, thumb_h as u16) } else { (frame.cols, frame.layer_rows) };
+                        let _ = k.place(out, layer, x as u16, y as u16, lc, lr, true);
+                        used.push(slot);
+                    }
+                    if !fine {
+                        frame.write_text(out, x as u16, y as u16);
+                    }
+                }
+                None => {
+                    let _ = write!(out, "\x1b[{};{}H{DIM}·\x1b[0m", y + thumb_h / 2 + 1, x + tile_w / 2 + 1);
+                }
+            }
+            let is_sel = first + i == selected;
+            let bg = if is_sel { SELECT_BG } else { "" };
+            let mark = if playing_id.as_deref() == Some(&v.id) {
+                format!("{ACCENT}▶")
+            } else if is_sel {
+                format!("{ACCENT}▌")
+            } else {
+                " ".into()
+            };
+            let ty = y + thumb_h + 1;
+            let title_style = if is_sel { format!("\x1b[1m{ACCENT}") } else { "\x1b[1m".to_string() };
+            let mut lines = wrap(&v.title, tile_w.saturating_sub(2), 2);
+            lines.resize(2, String::new());
+            for (j, line) in lines.iter().enumerate() {
+                let m = if j == 0 { mark.as_str() } else { " " };
+                let _ = write!(out, "\x1b[{};{}H{bg}{m}\x1b[0m{bg}{title_style}{}\x1b[0m", ty + j, x + 1, fit(line, tile_w.saturating_sub(1)));
+            }
+            let sub = [v.channel.as_str(), v.duration.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · ");
+            let _ = write!(out, "\x1b[{};{}H{bg} {DIM}{}\x1b[0m", ty + 2, x + 1, fit(&sub, tile_w.saturating_sub(1)));
+        }
+        for slot in std::mem::take(&mut self.grid_shown) {
+            if !used.contains(&slot)
+                && let Some(k) = self.grid_kitty.get(&slot)
+            {
+                k.delete(out);
+            }
+        }
+        self.grid_shown = used;
+        if loading_more {
+            let _ = write!(out, "\x1b[{};3H{DIM}loading more…\x1b[0m", rows - 1);
+        }
+    }
+
+    fn draw_rows(&mut self, out: &mut Vec<u8>, size: term::Size) {
+        let (cols, rows) = (usize::from(size.cols), usize::from(size.rows));
 
         let preview = cols >= 90 && rows >= 14;
         let pane = if preview { (cols * 2 / 5).min(64) } else { 0 };
@@ -702,10 +800,11 @@ impl App {
             let (cw, ch) = (f32::from(self.cell.0), f32::from(self.cell.1));
             let h = ((w as f32 * cw * 9.0 / 16.0) / ch).round().max(3.0) as usize;
             let h = h.min(rows.saturating_sub(12));
-            if let Some(Some(img)) = self.thumbs.get(&v.id) {
-                // same underlay style as the video (the plain picture only for `image`)
-                let style = if self.thumb_kitty.is_some() { self.config.style } else { self.config.style.fallback() };
-                let (frame, fine) = art(img, style, w as u16, h as u16, self.cell, self.config.scale);
+            self.visible.insert(v.id.clone());
+            self.thumbs.want([v.id.as_str()], true);
+            let style = if self.thumb_kitty.is_some() { self.config.style } else { self.config.style.fallback() };
+            if let Some(r) = self.thumbs.render(&v.id, style, w as u16, h as u16, self.cell, self.config.scale) {
+                let (frame, fine) = (&r.0, r.1);
                 if let (Some(layer), Some(k)) = (&frame.layer, &mut self.thumb_kitty) {
                     let (lc, lr) = if fine { (w as u16, h as u16) } else { (frame.cols, frame.layer_rows) };
                     let _ = k.place(out, layer, col as u16 - 1, 2, lc, lr, true);
@@ -735,6 +834,13 @@ impl App {
             k.delete(out);
         }
         self.thumb_shown = placed;
+        for v in self.tabs[self.tab].videos.iter().skip(self.tabs[self.tab].scroll).take(per_page) {
+            self.visible.insert(v.id.clone());
+        }
+    }
+
+    fn draw_overlays(&mut self, out: &mut Vec<u8>, size: term::Size) {
+        let (cols, rows) = (usize::from(size.cols), usize::from(size.rows));
         let _ = write!(out, "\x1b[{rows};1H{}", self.status_line(cols));
         if let Some(list) = &self.accounts {
             let w = 50.min(cols.saturating_sub(4));
@@ -768,6 +874,9 @@ impl App {
         {
             k.delete(out);
             self.thumb_shown = false;
+        }
+        if full {
+            self.clear_grid(out);
         }
         let area_rows = rows.saturating_sub(1).max(1);
         let style = if self.video_kitty.is_some() { self.config.style } else { self.config.style.fallback() };
@@ -807,6 +916,25 @@ impl App {
                 }
                 if !fine {
                     frame.write_text(out, 0, 0);
+                }
+                // ambient glow in the bars, refreshed a few times a second
+                if self.config.ambient && self.video_kitty.is_some() {
+                    if full || self.ambient_at.elapsed() >= Duration::from_millis(120) {
+                        let (cw, ch) = (f32::from(self.cell.0), f32::from(self.cell.1));
+                        let area = (f32::from(cols) * cw, f32::from(area_rows) * ch);
+                        let rect = ambient::video_rect(img.dimensions(), area);
+                        if ambient::has_bars(rect, area, self.cell) {
+                            ambient::place(out, &ambient::glow(img, area, rect), cols, area_rows);
+                            self.ambient_shown = true;
+                        } else if self.ambient_shown {
+                            ambient::delete(out);
+                            self.ambient_shown = false;
+                        }
+                        self.ambient_at = Instant::now();
+                    }
+                } else if self.ambient_shown {
+                    ambient::delete(out);
+                    self.ambient_shown = false;
                 }
             }
         } else if full {
@@ -861,10 +989,26 @@ impl App {
         } else {
             format!("{} / {}", now_secs(clock), now_secs(p.stream.duration))
         };
-        let right = format!(" {time}  vol {:.0}%  {}p ", self.config.volume * 100.0, p.stream.height);
+        let right = format!(
+            " {time}  vol {:.0}%  {DIM}r\x1b[0m {}p  {DIM}z\x1b[0m {}x  {DIM}g\x1b[0m {}  {DIM}a\x1b[0m {} ",
+            self.config.volume * 100.0,
+            p.stream.height,
+            self.config.scale,
+            self.config.style.name(),
+            if self.config.ambient { "ambient" } else { "no ambient" },
+        );
+        let right_w = format!(
+            " {time}  vol {:.0}%  r {}p  z {}x  g {}  a {} ",
+            self.config.volume * 100.0,
+            p.stream.height,
+            self.config.scale,
+            self.config.style.name(),
+            if self.config.ambient { "ambient" } else { "no ambient" },
+        )
+        .width();
         let title_w = (cols / 3).max(10);
         // one column spare: a character in the last cell can scroll the screen
-        let bar_w = cols.saturating_sub(title_w + right.width() + icon.width() + 4);
+        let bar_w = cols.saturating_sub(title_w + right_w + icon.width() + 4);
         let progress = if p.stream.duration > 0.0 { (clock / p.stream.duration).clamp(0.0, 1.0) } else { 0.0 };
         let filled = (progress * bar_w as f64).round() as usize;
         format!(
@@ -879,7 +1023,7 @@ impl App {
 /// Draw `img` over `cols` x `rows` cells. With `scale` above 1 the mini-ASCII
 /// styles draw their layer alone on a finer grid (smaller characters); the
 /// result's layer then covers `cols` x `rows` and its text is not used.
-fn art(img: &RgbaImage, style: Style, cols: u16, rows: u16, cell: (u16, u16), scale: f32) -> (underlay::Frame, bool) {
+pub fn art(img: &RgbaImage, style: Style, cols: u16, rows: u16, cell: (u16, u16), scale: f32) -> (underlay::Frame, bool) {
     let mini = matches!(style, Style::OverMini | Style::EdgeMini | Style::Mini);
     if scale > 1.01 && mini {
         let fine_cols = ((f32::from(cols) * scale).round() as u16).max(1);
@@ -969,6 +1113,7 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
     let size = term::size()?;
     let mut client = Client::new(jar);
     client.set_account(config.account);
+    let thumb_cache = thumbs::Thumbs::new(&client);
     let mut app = App {
         config,
         client,
@@ -986,8 +1131,14 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
         rx,
         playing: None,
         resolving: None,
-        thumbs: HashMap::new(),
-        thumb_asked: None,
+        thumbs: thumb_cache,
+        visible: HashSet::new(),
+        transfer,
+        grid_kitty: HashMap::new(),
+        grid_shown: Vec::new(),
+        grid_cols: 1,
+        ambient_shown: false,
+        ambient_at: Instant::now(),
         accounts: None,
         account_sel: 0,
         account_name: None,
@@ -1038,7 +1189,6 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
         while let Ok(msg) = app.rx.try_recv() {
             app.handle(msg);
         }
-        app.fetch_thumb();
         let mut ended = false;
         if let Some((_, p)) = &mut app.playing {
             ended = p.tick();
@@ -1060,7 +1210,11 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
             continue;
         }
         let mut out = Vec::with_capacity(64 * 1024);
-        let mut wait = Duration::from_millis(if app.resolving.is_some() || app.thumb_asked.is_some() { 60 } else { 500 });
+        let arrived = app.thumbs.poll();
+        if app.view == View::List && arrived.iter().any(|id| app.visible.contains(id)) {
+            app.dirty = true;
+        }
+        let mut wait = Duration::from_millis(if app.resolving.is_some() { 60 } else { 250 });
         match app.view {
             View::List => {
                 let second = app.playing.as_ref().map_or(0, |(_, p)| p.clock() as u64);

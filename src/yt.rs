@@ -43,10 +43,6 @@ impl Video {
     pub fn url(&self) -> String {
         format!("https://www.youtube.com/watch?v={}", self.id)
     }
-
-    pub fn thumbnail(&self) -> String {
-        format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", self.id)
-    }
 }
 
 #[derive(Default, Debug)]
