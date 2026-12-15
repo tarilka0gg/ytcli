@@ -25,6 +25,11 @@ use yt::{Account, Channel, Client, Feed, Page, Video};
 const TAB_NAMES: [&str; 5] = ["Home", "Subscriptions", "Search", "History", "Watch later"];
 const VIDEO_ID: u32 = 1;
 const THUMB_ID: u32 = 2;
+/// Channels whose videos are fetched ahead, and how many at once.
+const PREFETCH_CHANNELS: usize = 40;
+const PREFETCH_AT_ONCE: usize = 3;
+/// Pictures fetched ahead for a channel not shown: its first screen.
+const PREFETCH_PICTURES: usize = 12;
 /// How long the channel selection rests before its videos load.
 const CHANNEL_REST: Duration = Duration::from_millis(300);
 
@@ -126,6 +131,8 @@ struct App {
     chan_moved: Option<Instant>,
     /// The column where the videos pane starts.
     chan_split: u16,
+    /// Channel tabs waiting to be fetched ahead.
+    prefetch: std::collections::VecDeque<usize>,
     /// Past searches, newest first, and the one picked under the search line.
     searches: Vec<String>,
     search_pick: Option<usize>,
@@ -287,15 +294,37 @@ impl App {
     /// The tab holding the selected channel's videos, made and loaded on
     /// first use.
     fn channel_tab(&mut self) -> Option<usize> {
-        let c = self.channels.get(self.chan_sel)?.clone();
-        if let Some(&i) = self.chan_tabs.get(&c.id) {
-            return Some(i);
+        self.channel_tab_at(self.chan_sel, true)
+    }
+
+    /// The tab of channel `n`, made on first use; `load`: fetched now
+    /// unless it is already (else it waits for [`App::pump_prefetch`]).
+    fn channel_tab_at(&mut self, n: usize, load: bool) -> Option<usize> {
+        let c = self.channels.get(n)?.clone();
+        let i = match self.chan_tabs.get(&c.id) {
+            Some(&i) => i,
+            None => {
+                let i = self.tabs.len();
+                self.tabs.push(Tab::new(Feed::Channel(c.id.clone(), c.name)));
+                self.chan_tabs.insert(c.id, i);
+                i
+            }
+        };
+        if load && !self.tabs[i].loaded && !self.tabs[i].loading {
+            self.load(i, false);
         }
-        let i = self.tabs.len();
-        self.tabs.push(Tab::new(Feed::Channel(c.id.clone(), c.name)));
-        self.chan_tabs.insert(c.id, i);
-        self.load(i, false);
         Some(i)
+    }
+
+    /// Start the next channels fetched ahead, a few at once.
+    fn pump_prefetch(&mut self) {
+        let busy = self.chan_tabs.values().filter(|&&i| self.tabs[i].loading).count();
+        for _ in busy..PREFETCH_AT_ONCE {
+            let Some(i) = self.prefetch.pop_front() else { return };
+            if !self.tabs[i].loaded && !self.tabs[i].loading {
+                self.load(i, false);
+            }
+        }
     }
 
     /// The selected channel's tab when it exists already.
@@ -318,6 +347,16 @@ impl App {
         if to != self.chan_sel {
             self.chan_sel = to;
             self.chan_moved = Some(Instant::now());
+            // the channels around it next (past the first ones fetched ahead)
+            for n in (to.saturating_sub(3)..to + 6).rev() {
+                if let Some(at) = self.channel_tab_at(n, false)
+                    && !self.tabs[at].loaded
+                    && !self.tabs[at].loading
+                {
+                    self.prefetch.retain(|&q| q != at);
+                    self.prefetch.push_front(at);
+                }
+            }
         }
     }
 
@@ -415,7 +454,9 @@ impl App {
                     }
                     Err(e) => t.error = Some(e),
                 }
-                let ids: Vec<String> = self.tabs[tab].videos.iter().map(|v| v.id.clone()).collect();
+                // a channel's list: its first screen of pictures ahead
+                let ahead = if tab < TAB_NAMES.len() { usize::MAX } else { PREFETCH_PICTURES };
+                let ids: Vec<String> = self.tabs[tab].videos.iter().take(ahead).map(|v| v.id.clone()).collect();
                 self.thumbs.want(ids.iter().map(String::as_str), false);
             }
             Msg::Channels(result) => {
@@ -426,7 +467,12 @@ impl App {
                         self.channels_error = list.is_empty().then(|| "No subscriptions".to_string());
                         self.channels = list;
                         self.chan_sel = self.chan_sel.min(self.channels.len().saturating_sub(1));
-                        self.chan_moved = Some(Instant::now() - CHANNEL_REST);
+                        // the chosen one now, the next ones in the background
+                        self.channel_tab();
+                        for i in 0..self.channels.len().min(PREFETCH_CHANNELS) {
+                            let at = self.channel_tab_at(i, false);
+                            self.prefetch.extend(at);
+                        }
                     }
                     Err(e) => self.channels_error = Some(e),
                 }
@@ -787,6 +833,7 @@ impl App {
             *t = Tab::new(t.feed.clone());
         }
         self.chan_tabs.clear();
+        self.prefetch.clear();
         self.channels.clear();
         (self.channels_loaded, self.channels_loading, self.channels_error) = (false, false, None);
         (self.chan_sel, self.chan_scroll, self.chan_videos) = (0, 0, false);
@@ -1743,6 +1790,7 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
         chan_tabs: HashMap::new(),
         chan_moved: None,
         chan_split: 0,
+        prefetch: std::collections::VecDeque::new(),
         searches: config::searches(),
         search_pick: None,
         timeline: std::cell::Cell::new((0, 0, 0)),
@@ -1804,6 +1852,7 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
         while let Ok(msg) = app.rx.try_recv() {
             app.handle(msg);
         }
+        app.pump_prefetch();
         // the channel selection rested: its videos
         if app.chan_moved.is_some_and(|t| t.elapsed() >= CHANNEL_REST) && app.channel_view() {
             app.chan_moved = None;
