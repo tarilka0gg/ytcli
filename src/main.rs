@@ -1829,6 +1829,11 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
     } else {
         app.load(0, false);
     }
+    // History in the background too: its list, then its pictures (queued
+    // behind what is on screen), are there before the tab is opened
+    if app.client.jar().is_some() {
+        app.load(3, false);
+    }
     app.fetch_accounts();
     if app.client.jar().is_none() && !app.tabs.is_empty() {
         app.say("not signed in: no Firefox/Zen profile with a YouTube login found");
