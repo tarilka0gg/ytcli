@@ -40,7 +40,7 @@ enum Msg {
     Resolved {
         video: Video,
         at: f64,
-        result: Result<Stream, String>,
+        result: Result<Box<Stream>, String>,
     },
 }
 
@@ -221,7 +221,7 @@ impl App {
             {
                 result = player::resolve(&video.id, quality, Some(&path));
             }
-            let _ = tx.send(Msg::Resolved { video, at, result });
+            let _ = tx.send(Msg::Resolved { video, at, result: result.map(Box::new) });
         });
         self.dirty = true;
     }
@@ -287,7 +287,7 @@ impl App {
                             video.title = stream.title.clone();
                             video.channel = stream.channel.clone();
                         }
-                        match Playback::start(stream, at, self.config.volume, true) {
+                        match Playback::start(*stream, at, self.config.volume, true) {
                             Ok(p) => {
                                 self.playing = Some((video, p));
                                 self.last_frame = None;
@@ -885,7 +885,10 @@ impl App {
                 let _ = k.place(out, img, (cols - c) / 2, (area_rows - r) / 2, c, r, true);
                 self.video_shown = true;
             } else {
-                let (frame, fine) = art(img, style, cols, area_rows, self.cell, self.config.scale);
+                let (vw, vh) = self.playing.as_ref().map_or(img.dimensions(), |(_, p)| (p.stream.width, p.stream.height));
+                let layout = video_layout((vw, vh), style, cols, area_rows, self.cell, self.config.scale);
+                let fine = layout.fine;
+                let frame = video_art(img, &layout);
                 if fine && self.video_text {
                     // no text layer at this size: wipe "loading…" and old letters
                     out.extend_from_slice(b"\x1b[0m\x1b[2J");
@@ -932,12 +935,9 @@ impl App {
         if style == Style::Image {
             return Some((p.stream.width, p.stream.height));
         }
-        let (cw, ch) = (f32::from(self.cell.0.max(1)), f32::from(self.cell.1.max(1)));
-        let (aw, ah) = (f32::from(size.cols) * cw, f32::from(size.rows.saturating_sub(1).max(1)) * ch);
-        let scale = (aw / vw).min(ah / vh);
-        let fine = if matches!(style, Style::OverMini | Style::EdgeMini | Style::Mini) { self.config.scale.max(1.0) } else { 1.0 };
-        let w = (vw * scale * fine / (cw / 2.0)).round().min(vw);
-        let h = (vh * scale * fine / (ch / 4.0)).round().min(vh);
+        let rows = size.rows.saturating_sub(1).max(1);
+        let layout = video_layout((p.stream.width, p.stream.height), style, size.cols, rows, self.cell, self.config.scale);
+        let (_, _, w, h) = layout.fit;
         Some((w as u32, h as u32))
     }
 
@@ -991,6 +991,7 @@ impl App {
 /// Draw `img` over `cols` x `rows` cells. With `scale` above 1 the mini-ASCII
 /// styles draw their layer alone on a finer grid (smaller characters); the
 /// result's layer then covers `cols` x `rows` and its text is not used.
+/// A still picture (thumbnails) in `style`; mini styles drawn `scale` times finer.
 pub fn art(img: &RgbaImage, style: Style, cols: u16, rows: u16, cell: (u16, u16), scale: f32) -> (underlay::Frame, bool) {
     let mini = matches!(style, Style::OverMini | Style::EdgeMini | Style::Mini);
     if scale > 1.01 && mini {
@@ -1007,6 +1008,68 @@ pub fn art(img: &RgbaImage, style: Style, cols: u16, rows: u16, cell: (u16, u16)
     let mut opts = Options::new(cols, rows, cell);
     opts.max_layer_pixels = 2_000_000;
     (underlay::render(img, style, &opts), false)
+}
+
+/// How the video maps onto underlay's sample grid (2x4 samples per cell).
+struct Layout {
+    style: Style,
+    opts: Options,
+    /// Drawn on a grid finer than the terminal's: a layer only, no text.
+    fine: bool,
+    /// The sample grid, across and down.
+    grid: (usize, usize),
+    /// Where the picture sits in it: left, top, width, height, in samples.
+    fit: (usize, usize, usize, usize),
+}
+
+/// Mini styles with `scale` > 1 are drawn as plain mini on a grid `scale` times
+/// finer. The decoder is asked for exactly `fit`'s size, so a frame goes into
+/// the samples as it is: no resizing per frame. Samples are not square, so the
+/// fit uses the real cell size to keep the picture's shape.
+fn video_layout(video: (u32, u32), style: Style, cols: u16, rows: u16, cell: (u16, u16), scale: f32) -> Layout {
+    let mini = matches!(style, Style::OverMini | Style::EdgeMini | Style::Mini);
+    let (style, gcols, grows, gcell, max, fine) = if scale > 1.01 && mini {
+        let fine_cols = ((f32::from(cols) * scale).round() as u16).max(1);
+        let fine_rows = ((f32::from(rows) * scale).round() as u16).max(1);
+        let fine_cell = (
+            ((f32::from(cell.0) / scale).round() as u16).max(2),
+            ((f32::from(cell.1) / scale).round() as u16).max(4),
+        );
+        (Style::Mini, fine_cols, fine_rows, fine_cell, 4_000_000, true)
+    } else {
+        (style, cols, rows, cell, 2_000_000, false)
+    };
+    let mut opts = Options::new(gcols, grows, gcell);
+    opts.max_layer_pixels = max;
+    let (sw, sh) = (usize::from(gcols) * 2, usize::from(grows) * 4);
+    let area = (f32::from(cols) * f32::from(cell.0.max(1)), f32::from(rows) * f32::from(cell.1.max(1)));
+    let (vw, vh) = (video.0.max(1) as f32, video.1.max(1) as f32);
+    let k = (area.0 / vw).min(area.1 / vh);
+    let fw = ((vw * k * sw as f32 / area.0).round() as usize).clamp(1, sw);
+    let fh = ((vh * k * sh as f32 / area.1).round() as usize).clamp(1, sh);
+    Layout { style, opts, fine, grid: (sw, sh), fit: ((sw - fw) / 2, (sh - fh) / 2, fw, fh) }
+}
+
+/// One video frame drawn in the layout's style. A frame of another size (the
+/// decoder is still restarting after a resize) is stretched to the fit.
+fn video_art(img: &RgbaImage, l: &Layout) -> underlay::Frame {
+    let (sw, sh) = l.grid;
+    let (ox, oy, fw, fh) = l.fit;
+    let (iw, ih) = (img.width() as usize, img.height() as usize);
+    if (iw, ih) == (fw, fh) {
+        let samples = underlay::Samples::from_rgba(img, sw / 2, sh / 4, ox, oy);
+        return underlay::render_samples(&samples, l.style, &l.opts);
+    }
+    let raw = img.as_raw();
+    let samples = underlay::Samples::from_fn(sw / 2, sh / 4, |x, y| {
+        if iw == 0 || ih == 0 || x < ox || y < oy || x >= ox + fw || y >= oy + fh {
+            return ([0.0; 3], 0.0);
+        }
+        let (px, py) = ((x - ox) * iw / fw, (y - oy) * ih / fh);
+        let i = (py * iw + px) * 4;
+        ([f32::from(raw[i]), f32::from(raw[i + 1]), f32::from(raw[i + 2])], 1.0)
+    });
+    underlay::render_samples(&samples, l.style, &l.opts)
 }
 
 fn open_in_browser(url: &str) {
@@ -1109,7 +1172,7 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
         account_sel: 0,
         account_name: None,
         status: None,
-        cell: caps.cell.or(size.cell).unwrap_or((8, 16)),
+        cell: std::env::var("YT_CELL").ok().and_then(|v| { let (a, b) = v.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).or(caps.cell).or(size.cell).unwrap_or((8, 16)),
         video_kitty: transfer.map(|t| Kitty::new(t, VIDEO_ID)),
         thumb_kitty: transfer.map(|t| Kitty::new(t, THUMB_ID)),
         thumb_shown: false,
@@ -1209,8 +1272,7 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
                     if let Some(w) = wanted {
                         p.set_frame_size(w);
                     }
-                    let (due, n) = p.due_frame();
-                    let next = n.map(|pts| pts - p.clock());
+                    let (due, _) = p.due_frame();
                     if let Some(f) = due {
                         let (w, h) = p.frame_size();
                         if let Some(old) = app.last_frame.take() {
@@ -1224,11 +1286,6 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
                         last_second = second;
                         bar = true;
                     }
-                    wait = match next {
-                        _ if p.paused() => Duration::from_millis(250),
-                        Some(s) => Duration::from_secs_f64(s.clamp(0.001, 0.05)),
-                        None => Duration::from_millis(10),
-                    };
                 }
                 if new_frame || app.dirty || bar {
                     let full = app.dirty;
@@ -1236,6 +1293,14 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
                     out.extend_from_slice(b"\x1b[?2026h");
                     app.draw_player(&mut out, size, full, new_frame);
                     out.extend_from_slice(b"\x1b[?2026l");
+                }
+                // asked after drawing: a frame takes milliseconds to draw
+                if let Some((_, p)) = &mut app.playing {
+                    wait = match p.next_frame_at() {
+                        _ if p.paused() => Duration::from_millis(250),
+                        Some(pts) => Duration::from_secs_f64((pts - p.video_clock()).clamp(0.001, 0.05)),
+                        None => Duration::from_millis(10),
+                    };
                 }
             }
         }

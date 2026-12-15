@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use underlay::Style;
 
-pub const QUALITIES: [u32; 4] = [360, 480, 720, 1080];
+pub const QUALITIES: [u32; 7] = [360, 480, 720, 1080, 1440, 2160, 4320];
 /// How much finer than the terminal grid the mini ASCII is drawn.
 pub const SCALES: [f32; 4] = [1.0, 1.5, 2.0, 3.0];
 

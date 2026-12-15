@@ -22,6 +22,8 @@ pub struct Stream {
     pub audio: String,
     pub width: u32,
     pub height: u32,
+    /// yt-dlp's codec name of the picture, such as avc1.64001F or av01.0.17M.10.
+    pub vcodec: String,
     pub fps: f64,
     /// Seconds; 0 when unknown (live).
     pub duration: f64,
@@ -32,9 +34,13 @@ pub struct Stream {
 }
 
 /// yt-dlp's format choice: H.264 first (cheapest to decode), no taller than
-/// `quality`, with the best audio.
+/// `quality`, with the best audio. Above 1080p YouTube has no H.264, so there
+/// the tallest picture wins (VP9 or AV1, decoded on NVDEC when present).
 fn format_for(quality: u32) -> String {
     let q = quality;
+    if q > 1080 {
+        return format!("bv*[height<={q}][height>1080]+ba[acodec=opus]/bv*[height<={q}][height>1080]+ba/{}", format_for(1080));
+    }
     format!(
         "bv*[height<={q}][vcodec^=avc1]+ba[acodec=opus]/bv*[height<={q}][vcodec^=avc1]+ba/\
          bv*[height<={q}]+ba/b[height<={q}]/bv*+ba/b"
@@ -76,6 +82,7 @@ fn parse_stream(v: &Value) -> Result<Stream, String> {
         audio: String::new(),
         width: 0,
         height: 0,
+        vcodec: String::new(),
         fps: 30.0,
         duration: num(&v["duration"]),
         live: v["is_live"].as_bool().unwrap_or(false),
@@ -87,6 +94,7 @@ fn parse_stream(v: &Value) -> Result<Stream, String> {
         s.video = Some(url.to_string());
         s.width = num(&f["width"]) as u32;
         s.height = num(&f["height"]) as u32;
+        s.vcodec = f["vcodec"].as_str().unwrap_or_default().to_string();
         let fps = num(&f["fps"]);
         if fps > 1.0 {
             s.fps = fps;
@@ -346,18 +354,62 @@ struct VideoFeed {
     pool: Sender<Vec<u8>>,
     pending: VecDeque<Frame>,
     done: Arc<AtomicBool>,
+    /// A picture has arrived.
+    got: Arc<AtomicBool>,
+    /// Decoding on NVDEC.
+    hw: bool,
+    started: Instant,
+}
+
+/// Set once NVDEC failed to start a picture: software decoding from then on.
+static NVDEC_BROKEN: AtomicBool = AtomicBool::new(false);
+
+/// The NVIDIA hardware decoder for a yt-dlp codec name, used only above 1080p
+/// where software decoding cannot keep 60 fps (and below it, waking the
+/// discrete GPU costs more power than decoding on the CPU). YT_HWDEC=0 turns
+/// it off, YT_HWDEC=1 uses it at every size.
+fn nvdec(stream: &Stream) -> Option<&'static str> {
+    let force = std::env::var("YT_HWDEC").ok();
+    if force.as_deref() == Some("0") || NVDEC_BROKEN.load(Ordering::Relaxed) {
+        return None;
+    }
+    if force.as_deref() != Some("1") && stream.height <= 1088 {
+        return None;
+    }
+    if !Path::new("/dev/nvidia0").exists() {
+        return None;
+    }
+    let c = stream.vcodec.as_str();
+    Some(match () {
+        _ if c.starts_with("av01") => "av1_cuvid",
+        _ if c.starts_with("vp09") || c.starts_with("vp9") => "vp9_cuvid",
+        _ if c.starts_with("avc1") || c.starts_with("h264") => "h264_cuvid",
+        _ if c.starts_with("hev1") || c.starts_with("hvc1") => "hevc_cuvid",
+        _ => return None,
+    })
 }
 
 fn video_decoder(stream: &Stream, at: f64, size: (u32, u32)) -> Option<VideoFeed> {
     let url = stream.video.as_deref()?;
     let (w, h) = size;
+    let big = u64::from(stream.width) * u64::from(stream.height) > 1920 * 1088;
+    let hw = nvdec(stream);
     let mut cmd = Command::new("ffmpeg");
-    // a few decoder threads are plenty below 1080p, and each keeps frames in memory
-    cmd.args(["-threads", "3"]);
+    match hw {
+        Some(decoder) => cmd.args(["-c:v", decoder]),
+        // a few decoder threads are plenty to 1080p, and each keeps frames in memory
+        None => cmd.args(["-threads", if big { "0" } else { "3" }]),
+    };
     ffmpeg_input(&mut cmd, url, at, stream.live, stream.user_agent.as_deref());
     let fps = format!("{:.3}", stream.fps);
-    // output-side threads: without this ffmpeg starts ~30 threads and keeps 200 MB
-    cmd.args(["-an", "-sn", "-threads", "1", "-filter_threads", "1", "-r", &fps, "-fps_mode", "cfr", "-vf", &format!("scale={w}:{h}"), "-pix_fmt", "rgba", "-avioflags", "direct", "-f", "rawvideo", "-"]);
+    // Scaling 4K/8K down is the slow step once decoding is fast: give it threads.
+    // Output-side threads otherwise: without `-threads 1` ffmpeg starts ~30
+    // threads and keeps 200 MB.
+    // A full-screen sample grid is ~1 MP of RGBA: one scaler thread makes it
+    // only just in real time at 60 fps next to the drawing threads.
+    let out_px = u64::from(w) * u64::from(h);
+    let scalers = if big { "8" } else if out_px > 400_000 { "4" } else { "1" };
+    cmd.args(["-an", "-sn", "-threads", "1", "-filter_threads", scalers, "-r", &fps, "-fps_mode", "cfr", "-vf", &format!("scale={w}:{h}"), "-pix_fmt", "rgba", "-avioflags", "direct", "-f", "rawvideo", "-"]);
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let mut out = child.stdout.take()?;
     // a 64 KiB pipe means ~60 reads (and wakeups) per frame; 1 MiB is the usual max
@@ -366,6 +418,8 @@ fn video_decoder(stream: &Stream, at: f64, size: (u32, u32)) -> Option<VideoFeed
     let (pool, pool_rx) = channel::<Vec<u8>>();
     let done = Arc::new(AtomicBool::new(false));
     let done_writer = Arc::clone(&done);
+    let got = Arc::new(AtomicBool::new(false));
+    let got_writer = Arc::clone(&got);
     let start = if stream.live { 0.0 } else { at };
     let step = 1.0 / stream.fps;
     std::thread::spawn(move || {
@@ -377,13 +431,14 @@ fn video_decoder(stream: &Stream, at: f64, size: (u32, u32)) -> Option<VideoFeed
             if out.read_exact(&mut data).is_err() {
                 break;
             }
+            got_writer.store(true, Ordering::Release);
             if tx.send(Frame { pts: start + n as f64 * step, data }).is_err() {
                 return;
             }
         }
         done_writer.store(true, Ordering::Release);
     });
-    Some(VideoFeed { child, frames, pool, pending: VecDeque::new(), done })
+    Some(VideoFeed { child, frames, pool, pending: VecDeque::new(), done, got, hw: hw.is_some(), started: Instant::now() })
 }
 
 impl Drop for VideoFeed {
@@ -406,6 +461,9 @@ pub struct Playback {
     /// Size the decoder scales frames to.
     size: (u32, u32),
     last_restart: Instant,
+    /// The pictures' clock: wall time steered toward the audio clock, which
+    /// moves in steps of a whole audio period (85 ms).
+    smooth: Option<(f64, Instant)>,
 }
 
 impl Playback {
@@ -450,6 +508,7 @@ impl Playback {
             want_video: with_video,
             size,
             last_restart: Instant::now(),
+            smooth: None,
         })
     }
 
@@ -518,7 +577,8 @@ impl Playback {
 
     /// Decode at another size (restarts the picture decoder where the clock is).
     pub fn set_frame_size(&mut self, size: (u32, u32)) {
-        let size = ((size.0 & !1).max(2), (size.1 & !1).max(2));
+        // exact, odd or not: the frame goes into underlay's samples as it is
+        let size = (size.0.max(2), size.1.max(2));
         if size == self.size || self.stream.video.is_none() {
             return;
         }
@@ -533,8 +593,27 @@ impl Playback {
     }
 
     /// The newest frame that is due, and when the next one is.
+    /// The clock to show pictures by: smooth, a frame never early or late
+    /// because an audio period just ended. Follows the audio clock with a
+    /// half-second time constant and jumps to it after seeks or stalls.
+    pub fn video_clock(&mut self) -> f64 {
+        let audio = self.clock();
+        let now = Instant::now();
+        let v = match self.smooth {
+            Some((v, at)) if !self.paused() && !self.buffering() => {
+                let dt = now.duration_since(at).as_secs_f64();
+                let v = v + dt;
+                let err = audio - v;
+                if err.abs() > 0.15 { audio } else { v + err * (dt / 0.5).min(1.0) }
+            }
+            _ => audio,
+        };
+        self.smooth = Some((v, now));
+        v
+    }
+
     pub fn due_frame(&mut self) -> (Option<Frame>, Option<f64>) {
-        let clock = self.clock();
+        let clock = self.video_clock();
         let Some(feed) = self.video.as_mut() else { return (None, None) };
         while feed.pending.len() < 3 {
             match feed.frames.try_recv() {
@@ -549,6 +628,17 @@ impl Playback {
             }
         }
         (due, feed.pending.front().map(|f| f.pts))
+    }
+
+    /// When the next decoded frame is due, if one is waiting.
+    pub fn next_frame_at(&mut self) -> Option<f64> {
+        let feed = self.video.as_mut()?;
+        if feed.pending.is_empty()
+            && let Ok(f) = feed.frames.try_recv()
+        {
+            feed.pending.push_back(f);
+        }
+        feed.pending.front().map(|f| f.pts)
     }
 
     pub fn recycle(&self, data: Vec<u8>) {
@@ -574,6 +664,15 @@ impl Playback {
                 self.last_restart = Instant::now();
                 self.seek(clock);
             }
+            return false;
+        }
+        // NVDEC refused this stream (unsupported, or no GPU memory left): software
+        if let Some(v) = &self.video
+            && v.hw
+            && (v.done.load(Ordering::Acquire) || !v.got.load(Ordering::Acquire) && v.started.elapsed() > Duration::from_secs(6))
+        {
+            NVDEC_BROKEN.store(true, Ordering::Relaxed);
+            self.video = video_decoder(&self.stream, clock, self.size);
             return false;
         }
         let video_dead = self

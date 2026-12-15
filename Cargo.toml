@@ -28,3 +28,7 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# local underlay with the threaded mini layer until it is pushed
+[patch."https://github.com/tarilka0gg/underlay"]
+underlay = { path = "../underlay" }
