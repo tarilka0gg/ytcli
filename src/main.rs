@@ -880,16 +880,21 @@ impl App {
             let (vw, vh) = self.playing.as_ref().map_or(img.size, |(_, p)| (p.stream.width, p.stream.height));
             let layout = video_layout((vw, vh), style, cols, area_rows, self.cell, self.config.scale);
             let fine = layout.fine;
-            let frame = video_art(img, &layout);
+            let samples = video_samples(img, &layout);
             if fine && self.video_text {
                 // no text layer at this size: wipe "loading…" and old letters
                 out.extend_from_slice(b"\x1b[0m\x1b[2J");
             }
             self.video_text = !fine;
-            match (&frame.layer, &mut self.video_kitty) {
-                (Some(layer), Some(k)) => {
-                    let (lc, lr) = if fine { (cols, area_rows) } else { (frame.cols, frame.layer_rows) };
-                    let _ = k.place(out, layer, 0, 0, lc, lr, true);
+            let o = &layout.opts;
+            let (lc, lr) = if fine { (cols, area_rows) } else { (o.cols, o.layer_rows.unwrap_or(o.rows).min(o.rows)) };
+            // the layer is drawn straight into the memory the terminal reads
+            let mut text = None;
+            match (underlay::layer_size(&samples, layout.style, o), &mut self.video_kitty) {
+                (Some(size), Some(k)) => {
+                    let _ = k.place_with(out, size, 0, 0, lc, lr, true, |buf| {
+                        text = Some(underlay::render_samples_into(&samples, layout.style, o, buf));
+                    });
                     self.video_shown = true;
                 }
                 (None, Some(k)) if self.video_shown => {
@@ -899,6 +904,7 @@ impl App {
                 _ => {}
             }
             if !fine {
+                let frame = text.unwrap_or_else(|| underlay::render_samples(&samples, layout.style, o));
                 frame.write_text(out, 0, 0);
             }
         } else if full {
@@ -1038,14 +1044,13 @@ fn video_layout(video: (u32, u32), style: Style, cols: u16, rows: u16, cell: (u1
     Layout { style, opts, fine, grid: (sw, sh), fit: ((sw - fw) / 2, (sh - fh) / 2, fw, fh) }
 }
 
-/// One video frame drawn in the layout's style. The decoder delivers the fit's
-/// size; a frame of the old size while it restarts after a resize is placed
-/// as it is for that moment.
-fn video_art(frame: &player::Frame, l: &Layout) -> underlay::Frame {
+/// One video frame as samples of the layout's grid. The decoder delivers the
+/// fit's size; a frame of the old size while it restarts after a resize is
+/// placed as it is for that moment.
+fn video_samples(frame: &player::Frame, l: &Layout) -> underlay::Samples {
     let (sw, sh) = l.grid;
     let (ox, oy, _, _) = l.fit;
-    let samples = underlay::Samples::from_yuv420(&frame.data, frame.size.0, frame.size.1, sw / 2, sh / 4, ox, oy);
-    underlay::render_samples(&samples, l.style, &l.opts)
+    underlay::Samples::from_yuv420(&frame.data, frame.size.0, frame.size.1, sw / 2, sh / 4, ox, oy)
 }
 
 fn open_in_browser(url: &str) {
