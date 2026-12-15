@@ -125,6 +125,10 @@ fn ffmpeg_input(cmd: &mut Command, url: &str, at: f64, live: bool, agent: Option
     cmd.args(["-nostdin", "-v", "error"]);
     if url.starts_with("http") && !live {
         cmd.args(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "4"]);
+        // YouTube throttles open-ended ranges (`bytes=N-`) to ~250 KB/s after a
+        // short burst; bounded ranges come at full speed. Measured on a 720p
+        // stream: video start 0.75 -> 0.11 s, seek 3.7 -> 0.2 s.
+        cmd.args(["-request_size", "10000000"]);
     }
     if let Some(a) = agent {
         cmd.args(["-user_agent", a]);
