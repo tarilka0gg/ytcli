@@ -11,6 +11,47 @@ use std::time::{Duration, Instant};
 use underlay::kitty::Transfer;
 use underlay::term::Key;
 
+/// Turn on mouse reports (button presses and the wheel, SGR coordinates).
+pub const MOUSE_ON: &[u8] = b"\x1b[?1000h\x1b[?1006h";
+/// And off again, before the terminal is handed back.
+pub const MOUSE_OFF: &[u8] = b"\x1b[?1006l\x1b[?1000l";
+
+/// What the mouse did, at a 0-based cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mouse {
+    Left(u16, u16),
+    Right(u16, u16),
+    WheelUp(u16, u16),
+    WheelDown(u16, u16),
+}
+
+/// A key or a mouse event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    Key(Key),
+    Mouse(Mouse),
+}
+
+/// An SGR mouse report's body (`b;x;y` and the final `M`/`m`) as an event:
+/// presses and wheel turns, not releases or motion.
+fn mouse(params: &[u8], fin: u8) -> Option<Mouse> {
+    let text = std::str::from_utf8(params).ok()?;
+    let mut it = text.split(';').map(|n| n.parse::<u16>().ok());
+    let (b, x, y) = (it.next()??, it.next()??, it.next()??);
+    if fin != b'M' || b & 32 != 0 {
+        return None;
+    }
+    let (x, y) = (x.saturating_sub(1), y.saturating_sub(1));
+    // modifiers (shift 4, alt 8, ctrl 16) do not change what a press means
+    match b & !(4 | 8 | 16) {
+        0 => Some(Mouse::Left(x, y)),
+        2 => Some(Mouse::Right(x, y)),
+        64 => Some(Mouse::WheelUp(x, y)),
+        65 => Some(Mouse::WheelDown(x, y)),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Graphics {
     pub transfer: Option<Transfer>,
@@ -189,7 +230,7 @@ pub struct Input {
 }
 
 impl Input {
-    pub fn keys(&mut self, timeout: Duration) -> Vec<Key> {
+    pub fn events(&mut self, timeout: Duration) -> Vec<Event> {
         if self.carry.is_empty() && !wait_input_or_wake(timeout) {
             return Vec::new();
         }
@@ -215,9 +256,9 @@ impl Input {
     }
 }
 
-/// Keys in `bytes` and how many bytes were used; an unterminated string
-/// sequence (APC/DCS/OSC) at the end is left unused.
-fn decode(bytes: &[u8]) -> (Vec<Key>, usize) {
+/// Keys and mouse events in `bytes` and how many bytes were used; an
+/// unterminated string sequence (APC/DCS/OSC) at the end is left unused.
+fn decode(bytes: &[u8]) -> (Vec<Event>, usize) {
     let mut keys = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
@@ -235,11 +276,19 @@ fn decode(bytes: &[u8]) -> (Vec<Key>, usize) {
                     None => return (keys, i),
                 }
             }
-            [0x1b, b'[', b'A', ..] => (Some(Key::Up), 3),
-            [0x1b, b'[', b'B', ..] => (Some(Key::Down), 3),
-            [0x1b, b'[', b'C', ..] => (Some(Key::Right), 3),
-            [0x1b, b'[', b'D', ..] => (Some(Key::Left), 3),
-            [0x1b, b'[', b'Z', ..] => (Some(Key::BackTab), 3),
+            [0x1b, b'[', b'<', ..] => {
+                // SGR mouse report: ESC [ < b ; x ; y (M|m)
+                match rest[3..].iter().position(|b| *b == b'M' || *b == b'm') {
+                    Some(e) => (mouse(&rest[3..3 + e], rest[3 + e]).map(Event::Mouse), e + 4),
+                    None if rest.len() < 32 => return (keys, i),
+                    None => (None, 3),
+                }
+            }
+            [0x1b, b'[', b'A', ..] => (Some(Event::Key(Key::Up)), 3),
+            [0x1b, b'[', b'B', ..] => (Some(Event::Key(Key::Down)), 3),
+            [0x1b, b'[', b'C', ..] => (Some(Event::Key(Key::Right)), 3),
+            [0x1b, b'[', b'D', ..] => (Some(Event::Key(Key::Left)), 3),
+            [0x1b, b'[', b'Z', ..] => (Some(Event::Key(Key::BackTab)), 3),
             [0x1b, b'[', ..] | [0x1b, b'O', ..] => {
                 // other CSI/SS3 (also DA1 and size replies): skip to the final byte
                 let end = rest[2..]
@@ -248,12 +297,12 @@ fn decode(bytes: &[u8]) -> (Vec<Key>, usize) {
                     .map_or(rest.len(), |e| e + 3);
                 (None, end)
             }
-            [0x1b] => (Some(Key::Esc), 1),
-            [0x1b, ..] => (Some(Key::Esc), 1),
+            [0x1b] => (Some(Event::Key(Key::Esc)), 1),
+            [0x1b, ..] => (Some(Event::Key(Key::Esc)), 1),
             [b, ..] => match b {
-                3 => (Some(Key::CtrlC), 1),
-                b'\t' => (Some(Key::Tab), 1),
-                b'\r' | b'\n' => (Some(Key::Enter), 1),
+                3 => (Some(Event::Key(Key::CtrlC)), 1),
+                b'\t' => (Some(Event::Key(Key::Tab)), 1),
+                b'\r' | b'\n' => (Some(Event::Key(Key::Enter)), 1),
                 _ => {
                     let len = match b {
                         0xc0..=0xdf => 2,
@@ -263,7 +312,7 @@ fn decode(bytes: &[u8]) -> (Vec<Key>, usize) {
                     }
                     .min(rest.len());
                     (
-                        std::str::from_utf8(&rest[..len]).ok().and_then(|s| s.chars().next()).map(Key::Char),
+                        std::str::from_utf8(&rest[..len]).ok().and_then(|s| s.chars().next()).map(|c| Event::Key(Key::Char(c))),
                         len,
                     )
                 }
@@ -284,12 +333,30 @@ mod tests {
     fn late_graphics_replies_are_not_keys() {
         let input = b"\x1b_Gi=31;OK\x1b\\\x1b_Gi=32;OK\x1b\\\x1b[6;27;13t\x1b[?62;4cq\x1b[C";
         let (keys, used) = decode(input);
-        assert_eq!(keys, vec![Key::Char('q'), Key::Right]);
+        assert_eq!(keys, vec![Event::Key(Key::Char('q')), Event::Key(Key::Right)]);
         assert_eq!(used, input.len());
         let (keys, used) = decode(b"j\x1b_Gi=31;O");
-        assert_eq!(keys, vec![Key::Char('j')]);
+        assert_eq!(keys, vec![Event::Key(Key::Char('j'))]);
         assert_eq!(used, 1);
-        assert_eq!(decode(b"\x1b").0, vec![Key::Esc]);
+        assert_eq!(decode(b"\x1b").0, vec![Event::Key(Key::Esc)]);
+    }
+
+    #[test]
+    fn mouse_presses_and_wheel() {
+        let (ev, used) = decode(b"\x1b[<0;10;5M\x1b[<0;10;5m\x1b[<64;1;1M\x1b[<65;2;3M\x1b[<2;7;8M\x1b[<32;4;4Mq");
+        assert_eq!(
+            ev,
+            vec![
+                Event::Mouse(Mouse::Left(9, 4)),
+                Event::Mouse(Mouse::WheelUp(0, 0)),
+                Event::Mouse(Mouse::WheelDown(1, 2)),
+                Event::Mouse(Mouse::Right(6, 7)),
+                Event::Key(Key::Char('q')),
+            ]
+        );
+        assert_eq!(used, 60);
+        // a report cut off at the end waits for the rest
+        assert_eq!(decode(b"j\x1b[<0;1").1, 1);
     }
 
     #[test]

@@ -21,7 +21,7 @@ drawn by [underlay](https://github.com/tarilka0gg/underlay).
 - **Sound in the background:** leave the video with Esc and it keeps playing
   as audio while you browse; `w` brings the picture back.
 
-Needs `yt-dlp` and `ffmpeg`.
+Needs `ffmpeg`, and `yt-dlp` for what YouTube's player API does not give `yt` directly (live streams, videos that need a sign-in): stream URLs normally come from one request to that API, ~0.3 s.
 
 ## Keys
 
@@ -43,6 +43,8 @@ Needs `yt-dlp` and `ffmpeg`.
 | Video | |
 |---|---|
 | `space` | pause |
+| `p` / `n` | previous / next video of the list it was played from |
+| `l` | loop: play this video again when it ends (`l` again: off) |
 | `←`/`→` | 5 s back / forward |
 | `↓`/`↑` | 1 min back / forward |
 | `+`/`-`, `m` | volume, mute |
@@ -52,6 +54,16 @@ Needs `yt-dlp` and `ffmpeg`.
 | `r` | quality: up to 360p … 4320p |
 | `esc` | back to the list, sound keeps playing |
 | `q` | stop |
+
+| Mouse | |
+|---|---|
+| click a tab | switch to it |
+| click a video | select it; click it again to play |
+| wheel in the list | move |
+| click the timeline | jump there |
+| click the picture | pause / resume |
+| wheel on the video | volume |
+| right click | list ⇄ video |
 
 ## Settings
 

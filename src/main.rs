@@ -3,6 +3,7 @@
 mod config;
 mod cookies;
 mod player;
+mod streams;
 mod termio;
 mod thumbs;
 mod yt;
@@ -76,6 +77,19 @@ enum View {
     Player,
 }
 
+/// What a click on part of the screen means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hit {
+    Tab(usize),
+    /// A video of the current tab, by index.
+    Video(usize),
+    /// The picture of the playing video.
+    Picture,
+}
+
+/// A clickable area: rows `r0..r1`, columns `c0..c1` (0-based cells).
+type Area = (u16, u16, u16, u16, Hit);
+
 struct App {
     config: Config,
     client: Client,
@@ -88,6 +102,12 @@ struct App {
     playing: Option<(Video, Playback)>,
     resolving: Option<(String, String)>,
     thumbs: thumbs::Thumbs,
+    /// Where clicks land, as drawn last.
+    hits: Vec<Area>,
+    /// The player bar's timeline: row, first column, width (0 when none).
+    timeline: std::cell::Cell<(u16, u16, u16)>,
+    /// The end mode before `l` turned looping on, to go back to.
+    loop_from: Option<config::AtEnd>,
     /// Ids on screen now (a thumbnail arriving for one of them redraws).
     visible: HashSet<String>,
     transfer: Option<underlay::kitty::Transfer>,
@@ -221,7 +241,7 @@ impl App {
     }
 
     /// `full`: the whole yt-dlp, JS challenge included, and no stored stream
-    /// (after YouTube refused one).
+    /// or player API answer (after YouTube refused one).
     fn play_with(&mut self, video: Video, at: f64, full: bool) {
         self.resolving = Some((video.id.clone(), video.title.clone()));
         let (tx, quality) = (self.tx.clone(), self.config.quality);
@@ -237,7 +257,12 @@ impl App {
         let jar = self.client.jar().cloned();
         let cookie_file = self.cookie_file.clone();
         std::thread::spawn(move || {
-            let mut result = player::resolve(&video.id, quality, None, full);
+            // YouTube's player API first (one request, no Python); yt-dlp
+            // for what it refuses, and after a stream from it was refused
+            let mut result = if full { Err(String::new()) } else { streams::resolve(&video.id, quality) };
+            if result.is_err() {
+                result = player::resolve(&video.id, quality, None, full);
+            }
             if result.is_err() && !full {
                 result = player::resolve(&video.id, quality, None, true);
             }
@@ -366,6 +391,13 @@ impl App {
         }
     }
 
+    fn event(&mut self, e: termio::Event) {
+        match e {
+            termio::Event::Key(k) => self.key(k),
+            termio::Event::Mouse(m) => self.mouse(m),
+        }
+    }
+
     fn key(&mut self, key: Key) {
         if key == Key::CtrlC {
             self.quit = true;
@@ -423,12 +455,15 @@ impl App {
         };
         let clock = p.clock();
         match key {
-            Key::Char(' ' | 'p') => {
+            Key::Char(' ') => {
                 let paused = !p.paused();
                 p.set_paused(paused);
             }
             Key::Left | Key::Char('h') => p.seek(clock - 5.0),
-            Key::Right | Key::Char('l') => p.seek(clock + 5.0),
+            Key::Right => p.seek(clock + 5.0),
+            Key::Char('l') => self.toggle_loop(),
+            Key::Char('n') => self.step_video(true),
+            Key::Char('p') => self.step_video(false),
             Key::Down | Key::Char('j') => p.seek(clock - 60.0),
             Key::Up | Key::Char('k') => p.seek(clock + 60.0),
             Key::Char('+' | '=' | '0') => self.set_volume(self.config.volume + 0.05),
@@ -592,13 +627,93 @@ impl App {
         });
     }
 
-    /// The video after `id` in the tab it was started from.
+    /// `l`: play the video again and again, or back to what it was.
+    fn toggle_loop(&mut self) {
+        if self.config.at_end == config::AtEnd::Repeat {
+            self.config.at_end = self.loop_from.take().unwrap_or(config::AtEnd::Next);
+            self.say("loop off");
+        } else {
+            self.loop_from = Some(self.config.at_end);
+            self.config.at_end = config::AtEnd::Repeat;
+            self.say("loop on: plays this video again when it ends");
+        }
+    }
+
+    /// The video after (or before) `id` in the tab it was started from.
     fn next_after(&mut self, id: &str) -> Option<Video> {
+        self.neighbour(id, true)
+    }
+
+    fn neighbour(&mut self, id: &str, forward: bool) -> Option<Video> {
         let t = self.tabs.get_mut(self.from_tab?)?;
         let i = t.videos.iter().position(|v| v.id == id)?;
-        let next = t.videos.get(i + 1)?.clone();
-        t.selected = i + 1;
-        Some(next)
+        let j = if forward { i + 1 } else { i.checked_sub(1)? };
+        let video = t.videos.get(j)?.clone();
+        t.selected = j;
+        Some(video)
+    }
+
+    /// `n` / `p`: the next or previous video of the list it was played from.
+    fn step_video(&mut self, forward: bool) {
+        let Some(id) = self.playing.as_ref().map(|(v, _)| v.id.clone()) else { return };
+        match self.neighbour(&id, forward) {
+            Some(v) => {
+                self.say(format!("{}: {}", if forward { "next" } else { "previous" }, v.title));
+                self.last_frame = None;
+                self.play(v, 0.0);
+            }
+            None => self.say(if forward { "no next video in the list" } else { "no previous video in the list" }),
+        }
+    }
+
+    fn hit(&self, x: u16, y: u16) -> Option<Hit> {
+        self.hits.iter().find(|(r0, r1, c0, c1, _)| (*r0..*r1).contains(&y) && (*c0..*c1).contains(&x)).map(|a| a.4)
+    }
+
+    fn mouse(&mut self, m: termio::Mouse) {
+        use termio::Mouse;
+        self.dirty = true;
+        if self.accounts.is_some() || self.input.is_some() {
+            return;
+        }
+        match (self.view, m) {
+            (View::Player, Mouse::WheelUp(..)) => self.set_volume(self.config.volume + 0.05),
+            (View::Player, Mouse::WheelDown(..)) => self.set_volume(self.config.volume - 0.05),
+            (View::Player, Mouse::Right(..)) => self.show_list(),
+            (View::Player, Mouse::Left(x, y)) => {
+                let (row, from, width) = self.timeline.get();
+                if width > 0 && y == row && (from..from + width).contains(&x) {
+                    if let Some((_, p)) = &mut self.playing
+                        && p.stream.duration > 0.0
+                    {
+                        // the cell's middle: a click at either end reaches 0 and the end
+                        let at = (f64::from(x - from) + 0.5) / f64::from(width);
+                        let at = if x == from { 0.0 } else { at };
+                        p.seek(at * p.stream.duration);
+                    }
+                } else if self.hit(x, y) == Some(Hit::Picture)
+                    && let Some((_, p)) = &mut self.playing
+                {
+                    let paused = !p.paused();
+                    p.set_paused(paused);
+                }
+            }
+            (View::List, Mouse::WheelUp(..)) => self.list_key(Key::Up),
+            (View::List, Mouse::WheelDown(..)) => self.list_key(Key::Down),
+            (View::List, Mouse::Right(..)) => self.show_player(),
+            (View::List, Mouse::Left(x, y)) => match self.hit(x, y) {
+                Some(Hit::Tab(i)) => self.switch_tab(i),
+                Some(Hit::Video(i)) => {
+                    let t = &mut self.tabs[self.tab];
+                    if t.selected == i {
+                        self.list_key(Key::Enter);
+                    } else if i < t.videos.len() {
+                        t.selected = i;
+                    }
+                }
+                _ => {}
+            },
+        }
     }
 
     fn finished(&mut self) {
@@ -646,7 +761,7 @@ impl App {
         }
         let hints = match self.view {
             View::List => "enter play  v grid/list  / search  1-5 tabs  a account  w video  space pause  e at end  q quit",
-            View::Player => "space pause  ←→ 5s  ↑↓ 1m  +- vol  r quality  z size  g style  e at end  esc list",
+            View::Player => "space pause  ←→ 5s  ↑↓ 1m  p n prev next  l loop  +- vol  r quality  z size  g style  esc list",
         };
         let hints_w = hints.width();
         if left.is_empty() {
@@ -670,8 +785,13 @@ impl App {
         }
         out.extend_from_slice(b"\x1b[0m\x1b[2J\x1b[H");
         // tab bar
+        self.hits.clear();
         let mut bar = String::from(" ");
+        let mut at = 1u16;
         for (i, name) in TAB_NAMES.iter().enumerate() {
+            let w = format!("{} {name}", i + 1).width() as u16;
+            self.hits.push((0, 1, at, at + w, Hit::Tab(i)));
+            at += w + 3;
             if i == self.tab {
                 bar.push_str(&format!("\x1b[1m{ACCENT}{} {name}\x1b[0m   ", i + 1));
             } else {
@@ -762,6 +882,7 @@ impl App {
         for (i, v) in shown.iter().enumerate() {
             let (x, y) = ((i % ncols) * (tile_w + gap), 2 + (i / ncols) * tile_h);
             self.visible.insert(v.id.clone());
+            self.hits.push((y as u16, (y + tile_h) as u16, x as u16, (x + tile_w) as u16, Hit::Video(first + i)));
             match self.thumbs.render(&v.id, style, tile_w as u16, thumb_h as u16, self.cell, self.config.scale) {
                 Some(r) => {
                     let (frame, fine) = (&r.0, r.1);
@@ -845,6 +966,8 @@ impl App {
         }
         for (i, v) in t.videos.iter().enumerate().skip(t.scroll).take(per_page) {
             let row = 3 + (i - t.scroll) * 3;
+            // the title and the line under it (rows are 1-based here)
+            self.hits.push(((row - 1) as u16, (row + 1) as u16, 0, list_w as u16, Hit::Video(i)));
             let selected = i == t.selected;
             let bg = if selected { SELECT_BG } else { "" };
             let mark = if playing_id.as_deref() == Some(&v.id) {
@@ -866,6 +989,9 @@ impl App {
 
         // preview pane
         let selected = t.videos.get(t.selected).cloned();
+        if preview && selected.is_some() {
+            self.hits.push((1, rows.saturating_sub(1) as u16, (list_w + 1) as u16, cols as u16, Hit::Video(t.selected)));
+        }
         let mut placed = false;
         if preview && let Some(v) = selected {
             let col = list_w + 2;
@@ -914,7 +1040,7 @@ impl App {
 
     fn draw_overlays(&mut self, out: &mut Vec<u8>, size: term::Size) {
         let (cols, rows) = (usize::from(size.cols), usize::from(size.rows));
-        let _ = write!(out, "\x1b[{rows};1H{}", self.status_line(cols));
+        let _ = write!(out, "\x1b[{rows};1H{}\x1b[0m\x1b[K", self.status_line(cols));
         if let Some(list) = &self.accounts {
             let w = 50.min(cols.saturating_sub(4));
             let h = list.len().max(1) + 4;
@@ -997,7 +1123,11 @@ impl App {
             let _ = write!(out, "\x1b[{};{}H{DIM}{msg}\x1b[0m", area_rows / 2 + 1, (cols as usize).saturating_sub(msg.len()) / 2 + 1);
         }
         let line = self.player_bar(usize::from(cols));
-        let _ = write!(out, "\x1b[{rows};1H\x1b[0m{line}");
+        let _ = write!(out, "\x1b[{rows};1H\x1b[0m{line}\x1b[0m\x1b[K");
+        let (_, from, width) = self.timeline.get();
+        self.timeline.set((rows.saturating_sub(1), from, width));
+        self.hits.clear();
+        self.hits.push((0, rows.saturating_sub(1), 0, cols, Hit::Picture));
     }
 
     /// What the decoder should output: the full picture for the image style,
@@ -1017,6 +1147,7 @@ impl App {
     }
 
     fn player_bar(&self, cols: usize) -> String {
+        self.timeline.set((0, 0, 0));
         if self.input.is_some() || self.resolving.is_some() || self.status.as_ref().is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(3)) {
             return self.status_line(cols);
         }
@@ -1034,32 +1165,57 @@ impl App {
         } else {
             format!("{} / {}", now_secs(clock), now_secs(p.stream.duration))
         };
-        let right = format!(
-            " {time}  vol {:.0}%  {DIM}r\x1b[0m {}p  {DIM}z\x1b[0m {}x  {DIM}g\x1b[0m {} ",
-            self.config.volume * 100.0,
-            p.stream.height,
-            self.config.scale,
-            self.config.style.name(),
-        );
-        let right_w = format!(
-            " {time}  vol {:.0}%  r {}p  z {}x  g {} ",
-            self.config.volume * 100.0,
-            p.stream.height,
-            self.config.scale,
-            self.config.style.name(),
-        )
-        .width();
+        let mode = match self.config.at_end {
+            config::AtEnd::Repeat => "  ⟳ loop",
+            config::AtEnd::Next => "",
+            config::AtEnd::Stop => "  ■ stop at end",
+        };
+        let info = format!(" {time}  vol {:.0}%{mode}", self.config.volume * 100.0);
+        // keys, most wanted first: as many as fit are shown
+        let quality = format!("{}p", p.stream.height);
+        let scale = format!("{}x", self.config.scale);
+        let hints: [(&str, &str); 13] = [
+            ("space", "pause"),
+            ("←→", "5s"),
+            ("↑↓", "1m"),
+            ("p n", "prev next"),
+            ("l", "loop"),
+            ("+-", "vol"),
+            ("m", "mute"),
+            ("esc", "list"),
+            ("r", &quality),
+            ("z", &scale),
+            ("g", self.config.style.name()),
+            ("e", "at end"),
+            ("q", "stop"),
+        ];
         // one column spare: a character in the last cell can scroll the screen
-        let room = cols.saturating_sub(right_w + icon.width() + 4);
-        // the title as wide as it is (no padding gap before the timeline),
-        // leaving the timeline a fifth of the line at least
-        let min_bar = (cols / 5).max(10).min(room);
-        let title_w = v.title.width().min(room - min_bar);
-        let bar_w = room - title_w;
+        let fixed = 1 + icon.width() + 1 + 1 + info.width() + 1;
+        let avail = cols.saturating_sub(fixed);
+        // a short timeline: a sixth of the line, 10 to 40 cells
+        let bar_w = (cols / 6).clamp(10, 40).min(avail);
+        let after_bar = avail - bar_w;
+        // the title keeps up to a third of the line before keys take the rest
+        let want_title = v.title.width();
+        let mut title_w = want_title.min((cols / 3).max(16)).min(after_bar);
+        let mut keys = String::new();
+        let mut keys_w = 0;
+        for (k, what) in hints {
+            let w = 2 + k.width() + 1 + what.width();
+            if title_w + 1 + keys_w + w > after_bar {
+                break;
+            }
+            keys.push_str(&format!("  {DIM}{k}\x1b[0m {what}"));
+            keys_w += w;
+        }
+        // room left over: the rest of a long title
+        title_w = want_title.min(after_bar.saturating_sub(keys_w + usize::from(keys_w > 0)));
         let progress = if p.stream.duration > 0.0 { (clock / p.stream.duration).clamp(0.0, 1.0) } else { 0.0 };
         let filled = (progress * bar_w as f64).round() as usize;
+        let bar_from = 1 + icon.width() + 1 + title_w + 1;
+        self.timeline.set((0, bar_from as u16, bar_w as u16));
         format!(
-            " {ACCENT}{icon}\x1b[0m {} {ACCENT}{}{DIM}{}\x1b[0m{right}",
+            " {ACCENT}{icon}\x1b[0m {} {ACCENT}{}{DIM}{}\x1b[0m{info}{keys}",
             fit(&v.title, title_w),
             "━".repeat(filled),
             "─".repeat(bar_w.saturating_sub(filled)),
@@ -1215,10 +1371,17 @@ fn main() {
 fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<()> {
     let saved = term::saved_mode()?;
     std::panic::set_hook(Box::new(move |info| {
+        let _ = io::stdout().write_all(termio::MOUSE_OFF);
+        let _ = io::stdout().flush();
         term::restore(&saved);
         eprintln!("{info}");
     }));
     let screen = term::Screen::enter()?;
+    {
+        let mut o = io::stdout();
+        o.write_all(termio::MOUSE_ON)?;
+        o.flush()?;
+    }
     let caps = termio::probe();
     let mut input = termio::Input::default();
     // YT_GRAPHICS=none|direct|zlib|shm overrides what the terminal reported
@@ -1256,6 +1419,9 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
         resolving: None,
         thumbs: thumb_cache,
         visible: HashSet::new(),
+        hits: Vec::new(),
+        timeline: std::cell::Cell::new((0, 0, 0)),
+        loop_from: None,
         transfer,
         grid_kitty: HashMap::new(),
         grid_shown: Vec::new(),
@@ -1317,17 +1483,19 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
         if tick == player::Tick::Refused
             && let Some((video, p)) = app.playing.take()
         {
-            // URLs expire (hours of pause) or come back 403 now and then: ask
-            // yt-dlp for fresh ones at the same spot, twice at most per video
+            // URLs expire (hours of pause) or come back 403 now and then:
+            // fresh ones at the same spot, twice at most per video; the
+            // player API first, then the whole yt-dlp
             let tries = if app.refetched.0 == video.id { app.refetched.1 + 1 } else { 1 };
             app.streams.retain(|(id, _, _)| *id != video.id);
             app.refetched = (video.id.clone(), tries);
+            streams::forget_visitor();
             app.last_frame = None;
             if tries <= 2 {
                 let at = p.clock();
                 drop(p);
                 app.say("stream refused, asking again…");
-                app.play_with(video, at, true);
+                app.play_with(video, at, tries >= 2);
             } else {
                 app.view = View::List;
                 app.say("YouTube refuses this stream");
@@ -1341,8 +1509,8 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
             app.dirty = true;
         }
         if size.cols < 20 || size.rows < 5 {
-            for k in input.keys(Duration::from_millis(250)) {
-                app.key(k);
+            for e in input.events(Duration::from_millis(250)) {
+                app.event(e);
             }
             continue;
         }
@@ -1415,11 +1583,11 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
             stdout.write_all(&out)?;
             stdout.flush()?;
         }
-        for k in input.keys(wait) {
-            app.key(k);
+        for e in input.events(wait) {
+            app.event(e);
         }
     }
-    let mut out = Vec::new();
+    let mut out = termio::MOUSE_OFF.to_vec();
     underlay::kitty::delete_all(&mut out);
     stdout.write_all(&out)?;
     stdout.flush()?;

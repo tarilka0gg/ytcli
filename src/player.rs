@@ -1,6 +1,7 @@
-//! Playback: yt-dlp finds the streams, one ffmpeg decodes audio (played with
-//! cpal), another decodes video frames. The audio clock decides which frame
-//! is due, so picture and sound stay together.
+//! Playback: the player API (streams.rs) or yt-dlp finds the streams, one
+//! ffmpeg decodes audio (played with cpal), another decodes video frames.
+//! The audio clock decides which frame is due, so picture and sound stay
+//! together.
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
@@ -199,6 +200,8 @@ struct Shared {
     /// Decoder runs in a row that ended without a single sample: the
     /// server refuses the URL (403 when it expired or was never valid).
     silent_ends: AtomicU32,
+    /// Any sound at all from this stream yet.
+    heard_any: AtomicBool,
     starved: AtomicBool,
     record: Mutex<Record>,
 }
@@ -344,6 +347,7 @@ fn audio_decoder(stream: &Stream, at: f64, shared: Arc<Shared>, prod: Arc<Mutex<
             if !heard {
                 heard = true;
                 shared.silent_ends.store(0, Ordering::Relaxed);
+                shared.heard_any.store(true, Ordering::Relaxed);
             }
             let whole = n / 4 * 4;
             samples.clear();
@@ -601,6 +605,7 @@ impl Playback {
             volume: AtomicU32::new(volume.to_bits()),
             ended: AtomicBool::new(false),
             silent_ends: AtomicU32::new(0),
+            heard_any: AtomicBool::new(false),
             starved: AtomicBool::new(true),
             record: Mutex::new(Record { before: 0, real: 0, play_at: u64::MAX }),
         });
@@ -767,7 +772,10 @@ impl Playback {
         let near_end = self.stream.duration > 0.0 && clock > self.stream.duration - 2.0;
         let audio_done = self.shared.ended.load(Ordering::Acquire) && self.shared.starved.load(Ordering::Relaxed);
         if audio_done {
-            if self.shared.silent_ends.load(Ordering::Relaxed) >= 2 {
+            // refused at the very start (YouTube answers a URL with 403 now
+            // and then): new URLs at once; later, after two silent tries
+            let never = !self.shared.heard_any.load(Ordering::Relaxed) && !self.stream.live;
+            if self.shared.silent_ends.load(Ordering::Relaxed) >= 2 || never && self.shared.silent_ends.load(Ordering::Relaxed) >= 1 {
                 return Tick::Refused;
             }
             if near_end || self.stream.live || self.stream.duration <= 0.0 {
@@ -883,6 +891,7 @@ mod tests {
             volume: AtomicU32::new(1.0f32.to_bits()),
             ended: AtomicBool::new(false),
             silent_ends: AtomicU32::new(0),
+            heard_any: AtomicBool::new(false),
             starved: AtomicBool::new(false),
             record: Mutex::new(Record { before: 48_000, real: 4096, play_at: u64::MAX }),
         };
