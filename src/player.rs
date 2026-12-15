@@ -344,9 +344,9 @@ struct VideoFeed {
     done: Arc<AtomicBool>,
 }
 
-fn video_decoder(stream: &Stream, at: f64) -> Option<VideoFeed> {
+fn video_decoder(stream: &Stream, at: f64, size: (u32, u32)) -> Option<VideoFeed> {
     let url = stream.video.as_deref()?;
-    let (w, h) = (stream.width, stream.height);
+    let (w, h) = size;
     let mut cmd = Command::new("ffmpeg");
     // a few decoder threads are plenty below 1080p, and each keeps frames in memory
     cmd.args(["-threads", "3"]);
@@ -368,6 +368,8 @@ fn video_decoder(stream: &Stream, at: f64) -> Option<VideoFeed> {
         let size = (w * h * 4) as usize;
         for n in 0u64.. {
             let mut data = pool_rx.try_recv().unwrap_or_else(|_| vec![0u8; size]);
+            // buffers from before a size change
+            data.resize(size, 0);
             if out.read_exact(&mut data).is_err() {
                 break;
             }
@@ -397,6 +399,8 @@ pub struct Playback {
     audio: Option<Child>,
     video: Option<VideoFeed>,
     want_video: bool,
+    /// Size the decoder scales frames to.
+    size: (u32, u32),
     last_restart: Instant,
 }
 
@@ -430,7 +434,8 @@ impl Playback {
         if audio.is_none() {
             return Err("could not start ffmpeg (is it installed?)".into());
         }
-        let video = if with_video { video_decoder(&stream, at) } else { None };
+        let size = (stream.width, stream.height);
+        let video = if with_video { video_decoder(&stream, at, size) } else { None };
         Ok(Playback {
             stream,
             shared,
@@ -439,6 +444,7 @@ impl Playback {
             audio,
             video,
             want_video: with_video,
+            size,
             last_restart: Instant::now(),
         })
     }
@@ -488,7 +494,7 @@ impl Playback {
         self.audio = audio_decoder(&self.stream, to, Arc::clone(&self.shared), Arc::clone(&self.prod), generation);
         self.video = None;
         if self.want_video {
-            self.video = video_decoder(&self.stream, to);
+            self.video = video_decoder(&self.stream, to, self.size);
         }
     }
 
@@ -498,7 +504,23 @@ impl Playback {
         if !on {
             self.video = None;
         } else if self.video.is_none() {
-            self.video = video_decoder(&self.stream, self.clock());
+            self.video = video_decoder(&self.stream, self.clock(), self.size);
+        }
+    }
+
+    pub fn frame_size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    /// Decode at another size (restarts the picture decoder where the clock is).
+    pub fn set_frame_size(&mut self, size: (u32, u32)) {
+        let size = ((size.0 & !1).max(2), (size.1 & !1).max(2));
+        if size == self.size || self.stream.video.is_none() {
+            return;
+        }
+        self.size = size;
+        if self.video.is_some() {
+            self.video = video_decoder(&self.stream, self.clock(), size);
         }
     }
 
@@ -556,7 +578,7 @@ impl Playback {
             .is_some_and(|v| v.done.load(Ordering::Acquire) && v.pending.is_empty());
         if video_dead && !near_end && !self.stream.live && self.last_restart.elapsed() > Duration::from_secs(3) {
             self.last_restart = Instant::now();
-            self.video = video_decoder(&self.stream, clock);
+            self.video = video_decoder(&self.stream, clock, self.size);
         }
         false
     }

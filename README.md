@@ -10,7 +10,10 @@ drawn by [underlay](https://github.com/tarilka0gg/underlay).
   Floorp, Waterfox) at every start and keeps no copy. For other browsers,
   export a Netscape `cookies.txt` to `~/.config/ytcli/cookies.txt`.
 - **Tabs:** Home, Subscriptions, Search, History, Watch later.
-- **Light:** the picture goes to the terminal through shared memory and the
+- **Light:** video is drawn with underlay (over-mini: letters over a half-size
+  ASCII layer, like mcli), decoded straight at the size of its sample grid;
+  `g` switches style, including `image`, the plain picture. The picture goes
+  to the terminal through shared memory and the
   terminal scales it, so `yt` itself uses ~3 % of one core at 720p. ffmpeg
   decodes H.264 with a few threads (~7 %).
 - **Sound in the background:** leave the video with Esc and it keeps playing

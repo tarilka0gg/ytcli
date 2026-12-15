@@ -711,6 +711,27 @@ impl App {
         let _ = write!(out, "\x1b[{rows};1H\x1b[0m{line}");
     }
 
+    /// What the decoder should output: the full picture for the image style,
+    /// otherwise just underlay's sample grid (2x4 per cell), so nothing larger
+    /// than needed is decoded, piped or resized.
+    fn frame_size(&self, size: term::Size) -> Option<(u32, u32)> {
+        let (_, p) = self.playing.as_ref()?;
+        let (vw, vh) = (p.stream.width as f32, p.stream.height as f32);
+        if vw < 2.0 || vh < 2.0 {
+            return None;
+        }
+        let style = if self.video_kitty.is_some() { self.config.style } else { self.config.style.fallback() };
+        if style == Style::Image {
+            return Some((p.stream.width, p.stream.height));
+        }
+        let (cw, ch) = (f32::from(self.cell.0.max(1)), f32::from(self.cell.1.max(1)));
+        let (aw, ah) = (f32::from(size.cols) * cw, f32::from(size.rows.saturating_sub(1).max(1)) * ch);
+        let scale = (aw / vw).min(ah / vh);
+        let w = (vw * scale / (cw / 2.0)).round().min(vw);
+        let h = (vh * scale / (ch / 4.0)).round().min(vh);
+        Some((w as u32, h as u32))
+    }
+
     fn player_bar(&self, cols: usize) -> String {
         if self.input.is_some() || self.resolving.is_some() || self.status.as_ref().is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(3)) {
             return self.status_line(cols);
@@ -923,11 +944,15 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
             View::Player => {
                 let mut new_frame = false;
                 let mut bar = false;
+                let wanted = app.frame_size(size);
                 if let Some((_, p)) = &mut app.playing {
+                    if let Some(w) = wanted {
+                        p.set_frame_size(w);
+                    }
                     let (due, n) = p.due_frame();
                     let next = n.map(|pts| pts - p.clock());
                     if let Some(f) = due {
-                        let (w, h) = (p.stream.width, p.stream.height);
+                        let (w, h) = p.frame_size();
                         if let Some(old) = app.last_frame.take() {
                             p.recycle(old.into_raw());
                         }

@@ -19,7 +19,7 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             volume: 0.8,
-            style: Style::Image,
+            style: Style::OverMini,
             quality: 720,
             cookies: None,
         }
