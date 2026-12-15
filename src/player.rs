@@ -154,8 +154,16 @@ fn parse_stream(v: &Value) -> Result<Stream, String> {
     Ok(stream)
 }
 
+/// Sound waiting this long for data while playing: its decoder starts again.
+const STALL: Duration = Duration::from_secs(6);
+
 fn ffmpeg_input(cmd: &mut Command, url: &str, at: f64, live: bool, agent: Option<&str>) {
     cmd.args(["-nostdin", "-v", "error"]);
+    if url.starts_with("http") {
+        // a connection that stops sending fails after 10 s instead of
+        // waiting for ever (the reconnect options then take over)
+        cmd.args(["-rw_timeout", "10000000"]);
+    }
     if url.starts_with("http") && !live {
         cmd.args(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "4"]);
         // YouTube throttles open-ended ranges (`bytes=N-`) to ~250 KB/s after a
@@ -578,6 +586,10 @@ pub struct Playback {
     /// Size the decoder scales frames to.
     size: (u32, u32),
     last_restart: Instant,
+    /// Since when the sound has had no data while playing, and how many
+    /// restarts in a row that did not bring it back.
+    starved_since: Option<Instant>,
+    stalls: u32,
     /// The pictures' clock: wall time steered toward the audio clock, which
     /// moves in steps of a whole audio period (85 ms).
     smooth: Option<(f64, Instant)>,
@@ -627,6 +639,8 @@ impl Playback {
             want_video: with_video,
             size,
             last_restart: Instant::now(),
+            starved_since: None,
+            stalls: 0,
             smooth: None,
         })
     }
@@ -791,6 +805,25 @@ impl Playback {
                 self.seek(clock);
             }
             return Tick::Playing;
+        }
+        // a connection that stalls without failing leaves the sound waiting
+        // ("…") for good: start it again at the same spot, and after two
+        // restarts that bring nothing, ask for new URLs
+        if self.buffering() {
+            let since = *self.starved_since.get_or_insert_with(Instant::now);
+            if since.elapsed() > STALL && self.last_restart.elapsed() > STALL {
+                self.stalls += 1;
+                self.starved_since = None;
+                if self.stalls > 2 {
+                    return Tick::Refused;
+                }
+                self.last_restart = Instant::now();
+                self.seek(clock);
+                return Tick::Playing;
+            }
+        } else if !self.shared.starved.load(Ordering::Relaxed) {
+            self.starved_since = None;
+            self.stalls = 0;
         }
         // a GPU decoder refused this stream (unsupported, no memory left, no
         // driver): the next one, or software
