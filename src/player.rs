@@ -1,0 +1,626 @@
+//! Playback: yt-dlp finds the streams, one ffmpeg decodes audio (played with
+//! cpal), another decodes video frames. The audio clock decides which frame
+//! is due, so picture and sound stay together.
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{SampleFormat, StreamConfig};
+use ringbuf::traits::{Consumer, Observer, Producer, Split};
+use ringbuf::{HeapCons, HeapProd, HeapRb};
+use serde_json::Value;
+use std::collections::VecDeque;
+use std::io::Read;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError, channel, sync_channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug)]
+pub struct Stream {
+    pub video: Option<String>,
+    pub audio: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    /// Seconds; 0 when unknown (live).
+    pub duration: f64,
+    pub live: bool,
+    pub user_agent: Option<String>,
+    pub title: String,
+    pub channel: String,
+}
+
+/// yt-dlp's format choice: H.264 first (cheapest to decode), no taller than
+/// `quality`, with the best audio.
+fn format_for(quality: u32) -> String {
+    let q = quality;
+    format!(
+        "bv*[height<={q}][vcodec^=avc1]+ba[acodec=opus]/bv*[height<={q}][vcodec^=avc1]+ba/\
+         bv*[height<={q}]+ba/b[height<={q}]/bv*+ba/b"
+    )
+}
+
+pub fn resolve(id: &str, quality: u32, cookies: Option<&Path>) -> Result<Stream, String> {
+    let mut cmd = Command::new("yt-dlp");
+    cmd.args(["-J", "--no-playlist", "--no-warnings", "-f", &format_for(quality)]);
+    if let Some(c) = cookies {
+        cmd.arg("--cookies").arg(c);
+    }
+    cmd.arg(format!("https://www.youtube.com/watch?v={id}"));
+    let out = cmd
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("yt-dlp: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let line = err
+            .lines()
+            .rev()
+            .find(|l| l.starts_with("ERROR"))
+            .unwrap_or("yt-dlp failed")
+            .trim_start_matches("ERROR: ")
+            .to_string();
+        return Err(line);
+    }
+    let v: Value = serde_json::from_slice(&out.stdout).map_err(|_| "yt-dlp sent bad JSON")?;
+    parse_stream(&v)
+}
+
+fn parse_stream(v: &Value) -> Result<Stream, String> {
+    let agent = |f: &Value| f["http_headers"]["User-Agent"].as_str().map(String::from);
+    let num = |x: &Value| x.as_f64().unwrap_or(0.0);
+    let mut stream = Stream {
+        video: None,
+        audio: String::new(),
+        width: 0,
+        height: 0,
+        fps: 30.0,
+        duration: num(&v["duration"]),
+        live: v["is_live"].as_bool().unwrap_or(false),
+        user_agent: agent(v),
+        title: v["title"].as_str().unwrap_or_default().to_string(),
+        channel: v["channel"].as_str().or(v["uploader"].as_str()).unwrap_or_default().to_string(),
+    };
+    let set_video = |s: &mut Stream, f: &Value, url: &str| {
+        s.video = Some(url.to_string());
+        s.width = num(&f["width"]) as u32;
+        s.height = num(&f["height"]) as u32;
+        let fps = num(&f["fps"]);
+        if fps > 1.0 {
+            s.fps = fps;
+        }
+    };
+    if let Some(parts) = v["requested_formats"].as_array() {
+        for f in parts {
+            let Some(url) = f["url"].as_str() else { continue };
+            if f["vcodec"].as_str().is_some_and(|c| c != "none") && stream.video.is_none() {
+                set_video(&mut stream, f, url);
+                stream.user_agent = agent(f).or(stream.user_agent.take());
+            } else if stream.audio.is_empty() {
+                stream.audio = url.to_string();
+            }
+        }
+    } else if let Some(url) = v["url"].as_str() {
+        stream.audio = url.to_string();
+        if v["vcodec"].as_str().is_some_and(|c| c != "none") {
+            set_video(&mut stream, v, url);
+        }
+    }
+    if stream.audio.is_empty() {
+        // video-only answer: let ffmpeg take the sound from the same URL
+        stream.audio = stream.video.clone().ok_or("yt-dlp gave no stream")?;
+    }
+    if stream.video.is_some() && (stream.width < 2 || stream.height < 2) {
+        stream.width = 1280;
+        stream.height = 720;
+    }
+    stream.width &= !1;
+    stream.height &= !1;
+    Ok(stream)
+}
+
+fn ffmpeg_input(cmd: &mut Command, url: &str, at: f64, live: bool, agent: Option<&str>) {
+    cmd.args(["-nostdin", "-v", "error"]);
+    if url.starts_with("http") && !live {
+        cmd.args(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "4"]);
+    }
+    if let Some(a) = agent {
+        cmd.args(["-user_agent", a]);
+    }
+    if at > 0.05 && !live {
+        cmd.args(["-ss", &format!("{at:.3}")]);
+    }
+    cmd.args(["-i", url]);
+}
+
+// ---------------------------------------------------------------- audio
+
+struct Record {
+    /// Frames taken from the ring before the last callback's buffer.
+    before: u64,
+    /// Real (non-silent) frames in that buffer.
+    real: u64,
+    /// When its first frame reaches the speaker, ns after `epoch`.
+    play_at: u64,
+}
+
+struct Shared {
+    epoch: Instant,
+    rate: u32,
+    /// Bumped by every seek; the callback empties the ring when it sees a new one.
+    generation: AtomicU64,
+    seen: AtomicU64,
+    /// Position (f64 bits) where this generation starts.
+    base: AtomicU64,
+    paused: AtomicBool,
+    /// Clock (f64 bits) at the moment of pausing.
+    frozen: AtomicU64,
+    volume: AtomicU32,
+    /// The decoder of this generation reached the end.
+    ended: AtomicBool,
+    starved: AtomicBool,
+    record: Mutex<Record>,
+}
+
+fn f64_load(a: &AtomicU64) -> f64 {
+    f64::from_bits(a.load(Ordering::Acquire))
+}
+
+fn f64_store(a: &AtomicU64, v: f64) {
+    a.store(v.to_bits(), Ordering::Release);
+}
+
+impl Shared {
+    fn clock(&self) -> f64 {
+        if self.paused.load(Ordering::Acquire) {
+            return f64_load(&self.frozen);
+        }
+        let base = f64_load(&self.base);
+        if self.seen.load(Ordering::Acquire) != self.generation.load(Ordering::Acquire) {
+            return base;
+        }
+        let r = self.record.lock().unwrap_or_else(|e| e.into_inner());
+        let now = self.epoch.elapsed().as_nanos() as u64;
+        let rate = f64::from(self.rate);
+        let since = now.saturating_sub(r.play_at) as f64 / 1e9;
+        base + r.before as f64 / rate + since.min(r.real as f64 / rate)
+    }
+}
+
+/// Frames per device period on Linux: the ALSA default through PipeWire keeps
+/// ~20 ms queued, which goes silent under large power-saving quanta (same as mcli).
+fn buffer_size(supported: &cpal::SupportedBufferSize) -> cpal::BufferSize {
+    let wanted = std::env::var("YT_AUDIO_PERIOD")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(4096);
+    if wanted == 0 {
+        return cpal::BufferSize::Default;
+    }
+    match supported {
+        cpal::SupportedBufferSize::Range { min, max } => {
+            cpal::BufferSize::Fixed(wanted.clamp(*min, *max))
+        }
+        cpal::SupportedBufferSize::Unknown => cpal::BufferSize::Fixed(wanted),
+    }
+}
+
+struct Callback {
+    cons: HeapCons<f32>,
+    shared: Arc<Shared>,
+    channels: usize,
+    taken: u64,
+}
+
+impl Callback {
+    fn fill<T: Copy>(&mut self, data: &mut [T], info: &cpal::OutputCallbackInfo, conv: fn(f32) -> T) {
+        let sh = &*self.shared;
+        let generation = sh.generation.load(Ordering::Acquire);
+        if generation != sh.seen.load(Ordering::Relaxed) {
+            self.cons.clear();
+            self.taken = 0;
+            if let Ok(mut r) = sh.record.lock() {
+                *r = Record { before: 0, real: 0, play_at: u64::MAX };
+            }
+            sh.seen.store(generation, Ordering::Release);
+        }
+        let silence = conv(0.0);
+        if sh.paused.load(Ordering::Acquire) {
+            data.fill(silence);
+            return;
+        }
+        let ts = info.timestamp();
+        let delay = ts.playback.duration_since(ts.callback);
+        let v = f32::from_bits(sh.volume.load(Ordering::Relaxed));
+        let gain = v * v;
+        let mut real = 0u64;
+        let mut lr = [0f32; 2];
+        for frame in data.chunks_mut(self.channels) {
+            if self.cons.occupied_len() >= 2 {
+                self.cons.pop_slice(&mut lr);
+                real += 1;
+            } else {
+                lr = [0.0, 0.0];
+            }
+            frame[0] = conv(lr[0] * gain);
+            if frame.len() > 1 {
+                frame[1] = conv(lr[1] * gain);
+                frame[2..].fill(silence);
+            }
+        }
+        sh.starved.store(real == 0, Ordering::Relaxed);
+        if let Ok(mut r) = sh.record.try_lock() {
+            *r = Record {
+                before: self.taken,
+                real,
+                play_at: (sh.epoch.elapsed() + delay).as_nanos() as u64,
+            };
+        }
+        self.taken += real;
+    }
+}
+
+fn open_output(cons: HeapCons<f32>, shared: Arc<Shared>, device: cpal::Device, config: StreamConfig, format: SampleFormat) -> Result<cpal::Stream, String> {
+    let mut cb = Callback { cons, shared, channels: usize::from(config.channels.max(1)), taken: 0 };
+    let err = |_e: cpal::Error| {};
+    let stream = match format {
+        SampleFormat::F32 => device.build_output_stream(config, move |d: &mut [f32], i| cb.fill(d, i, |s| s), err, None),
+        SampleFormat::I16 => device.build_output_stream(config, move |d: &mut [i16], i| cb.fill(d, i, |s| (s.clamp(-1.0, 1.0) * 32767.0) as i16), err, None),
+        SampleFormat::I32 => device.build_output_stream(config, move |d: &mut [i32], i| cb.fill(d, i, |s| (f64::from(s.clamp(-1.0, 1.0)) * 2147483647.0) as i32), err, None),
+        SampleFormat::U16 => device.build_output_stream(config, move |d: &mut [u16], i| cb.fill(d, i, |s| ((s.clamp(-1.0, 1.0) + 1.0) * 32767.5) as u16), err, None),
+        other => return Err(format!("unsupported audio format {other:?}")),
+    }
+    .map_err(|e| format!("audio: {e}"))?;
+    stream.play().map_err(|e| format!("audio: {e}"))?;
+    Ok(stream)
+}
+
+/// ffmpeg → f32 stereo → ring, for one generation.
+fn audio_decoder(stream: &Stream, at: f64, shared: Arc<Shared>, prod: Arc<Mutex<HeapProd<f32>>>, generation: u64) -> Option<Child> {
+    let mut cmd = Command::new("ffmpeg");
+    ffmpeg_input(&mut cmd, &stream.audio, at, stream.live, stream.user_agent.as_deref());
+    cmd.args(["-vn", "-sn", "-threads", "1", "-ac", "2", "-ar", &shared.rate.to_string(), "-f", "f32le", "-"]);
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut out = child.stdout.take()?;
+    std::thread::spawn(move || {
+        let current = |sh: &Shared| sh.generation.load(Ordering::Acquire) == generation;
+        // the callback must empty the old ring first, or it drops our start
+        while shared.seen.load(Ordering::Acquire) != generation {
+            if !current(&shared) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let mut bytes = vec![0u8; 32 * 1024];
+        let mut samples: Vec<f32> = Vec::with_capacity(8 * 1024);
+        let mut carry = 0usize;
+        loop {
+            let n = match out.read(&mut bytes[carry..]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n + carry,
+            };
+            let whole = n / 4 * 4;
+            samples.clear();
+            samples.extend(bytes[..whole].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+            bytes.copy_within(whole..n, 0);
+            carry = n - whole;
+            let mut rest = &samples[..];
+            while !rest.is_empty() {
+                {
+                    let mut p = prod.lock().unwrap_or_else(|e| e.into_inner());
+                    if !current(&shared) {
+                        return;
+                    }
+                    let pushed = p.push_slice(rest);
+                    rest = &rest[pushed..];
+                }
+                if !rest.is_empty() {
+                    // the ring holds 2 s; refill in large steps
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+        if current(&shared) {
+            shared.ended.store(true, Ordering::Release);
+        }
+    });
+    Some(child)
+}
+
+// ---------------------------------------------------------------- video
+
+pub struct Frame {
+    pub pts: f64,
+    pub data: Vec<u8>,
+}
+
+struct VideoFeed {
+    child: Child,
+    frames: Receiver<Frame>,
+    pool: Sender<Vec<u8>>,
+    pending: VecDeque<Frame>,
+    done: Arc<AtomicBool>,
+}
+
+fn video_decoder(stream: &Stream, at: f64) -> Option<VideoFeed> {
+    let url = stream.video.as_deref()?;
+    let (w, h) = (stream.width, stream.height);
+    let mut cmd = Command::new("ffmpeg");
+    // a few decoder threads are plenty below 1080p, and each keeps frames in memory
+    cmd.args(["-threads", "3"]);
+    ffmpeg_input(&mut cmd, url, at, stream.live, stream.user_agent.as_deref());
+    let fps = format!("{:.3}", stream.fps);
+    // output-side threads: without this ffmpeg starts ~30 threads and keeps 200 MB
+    cmd.args(["-an", "-sn", "-threads", "1", "-filter_threads", "1", "-r", &fps, "-fps_mode", "cfr", "-vf", &format!("scale={w}:{h}"), "-pix_fmt", "rgba", "-avioflags", "direct", "-f", "rawvideo", "-"]);
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut out = child.stdout.take()?;
+    // a 64 KiB pipe means ~60 reads (and wakeups) per frame; 1 MiB is the usual max
+    let _ = rustix::pipe::fcntl_setpipe_size(&out, 1 << 20);
+    let (tx, frames): (SyncSender<Frame>, _) = sync_channel(2);
+    let (pool, pool_rx) = channel::<Vec<u8>>();
+    let done = Arc::new(AtomicBool::new(false));
+    let done_writer = Arc::clone(&done);
+    let start = if stream.live { 0.0 } else { at };
+    let step = 1.0 / stream.fps;
+    std::thread::spawn(move || {
+        let size = (w * h * 4) as usize;
+        for n in 0u64.. {
+            let mut data = pool_rx.try_recv().unwrap_or_else(|_| vec![0u8; size]);
+            if out.read_exact(&mut data).is_err() {
+                break;
+            }
+            if tx.send(Frame { pts: start + n as f64 * step, data }).is_err() {
+                return;
+            }
+        }
+        done_writer.store(true, Ordering::Release);
+    });
+    Some(VideoFeed { child, frames, pool, pending: VecDeque::new(), done })
+}
+
+impl Drop for VideoFeed {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+// ---------------------------------------------------------------- playback
+
+pub struct Playback {
+    pub stream: Stream,
+    shared: Arc<Shared>,
+    prod: Arc<Mutex<HeapProd<f32>>>,
+    _output: cpal::Stream,
+    audio: Option<Child>,
+    video: Option<VideoFeed>,
+    want_video: bool,
+    last_restart: Instant,
+}
+
+impl Playback {
+    pub fn start(stream: Stream, at: f64, volume: f32, with_video: bool) -> Result<Playback, String> {
+        let host = cpal::default_host();
+        let device = host.default_output_device().ok_or("no audio output device")?;
+        let default = device.default_output_config().map_err(|e| format!("audio: {e}"))?;
+        let format = default.sample_format();
+        let buffer = buffer_size(default.buffer_size());
+        let mut config: StreamConfig = default.into();
+        config.buffer_size = buffer;
+        let rate = config.sample_rate;
+        let (prod, cons) = HeapRb::<f32>::new(rate as usize * 2 * 2).split();
+        let shared = Arc::new(Shared {
+            epoch: Instant::now(),
+            rate,
+            generation: AtomicU64::new(1),
+            seen: AtomicU64::new(0),
+            base: AtomicU64::new(at.to_bits()),
+            paused: AtomicBool::new(false),
+            frozen: AtomicU64::new(at.to_bits()),
+            volume: AtomicU32::new(volume.to_bits()),
+            ended: AtomicBool::new(false),
+            starved: AtomicBool::new(true),
+            record: Mutex::new(Record { before: 0, real: 0, play_at: u64::MAX }),
+        });
+        let output = open_output(cons, Arc::clone(&shared), device, config, format)?;
+        let prod = Arc::new(Mutex::new(prod));
+        let audio = audio_decoder(&stream, at, Arc::clone(&shared), Arc::clone(&prod), 1);
+        if audio.is_none() {
+            return Err("could not start ffmpeg (is it installed?)".into());
+        }
+        let video = if with_video { video_decoder(&stream, at) } else { None };
+        Ok(Playback {
+            stream,
+            shared,
+            prod,
+            _output: output,
+            audio,
+            video,
+            want_video: with_video,
+            last_restart: Instant::now(),
+        })
+    }
+
+    pub fn clock(&self) -> f64 {
+        self.shared.clock()
+    }
+
+    pub fn paused(&self) -> bool {
+        self.shared.paused.load(Ordering::Acquire)
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        if paused == self.paused() {
+            return;
+        }
+        if paused {
+            f64_store(&self.shared.frozen, self.clock());
+            self.shared.paused.store(true, Ordering::Release);
+        } else {
+            self.shared.paused.store(false, Ordering::Release);
+        }
+    }
+
+    pub fn set_volume(&self, v: f32) {
+        self.shared.volume.store(v.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Start both decoders over at `to` seconds.
+    pub fn seek(&mut self, to: f64) {
+        if self.stream.live {
+            return;
+        }
+        let end = if self.stream.duration > 0.0 { (self.stream.duration - 1.0).max(0.0) } else { f64::MAX };
+        let to = to.clamp(0.0, end);
+        let generation = {
+            let _guard = self.prod.lock().unwrap_or_else(|e| e.into_inner());
+            f64_store(&self.shared.base, to);
+            f64_store(&self.shared.frozen, to);
+            self.shared.ended.store(false, Ordering::Release);
+            self.shared.generation.fetch_add(1, Ordering::AcqRel) + 1
+        };
+        if let Some(mut old) = self.audio.take() {
+            let _ = old.kill();
+            let _ = old.wait();
+        }
+        self.audio = audio_decoder(&self.stream, to, Arc::clone(&self.shared), Arc::clone(&self.prod), generation);
+        self.video = None;
+        if self.want_video {
+            self.video = video_decoder(&self.stream, to);
+        }
+    }
+
+    /// Decode pictures or not (off while the list is shown: sound only).
+    pub fn set_video(&mut self, on: bool) {
+        self.want_video = on;
+        if !on {
+            self.video = None;
+        } else if self.video.is_none() {
+            self.video = video_decoder(&self.stream, self.clock());
+        }
+    }
+
+    pub fn has_video(&self) -> bool {
+        self.stream.video.is_some()
+    }
+
+    /// The newest frame that is due, and when the next one is.
+    pub fn due_frame(&mut self) -> (Option<Frame>, Option<f64>) {
+        let clock = self.clock();
+        let Some(feed) = self.video.as_mut() else { return (None, None) };
+        while feed.pending.len() < 3 {
+            match feed.frames.try_recv() {
+                Ok(f) => feed.pending.push_back(f),
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            }
+        }
+        let mut due: Option<Frame> = None;
+        while feed.pending.front().is_some_and(|f| f.pts <= clock + 0.004) {
+            if let Some(old) = due.replace(feed.pending.pop_front().expect("front")) {
+                let _ = feed.pool.send(old.data);
+            }
+        }
+        (due, feed.pending.front().map(|f| f.pts))
+    }
+
+    pub fn recycle(&self, data: Vec<u8>) {
+        if let Some(feed) = &self.video {
+            let _ = feed.pool.send(data);
+        }
+    }
+
+    pub fn buffering(&self) -> bool {
+        !self.paused() && self.shared.starved.load(Ordering::Relaxed) && !self.shared.ended.load(Ordering::Acquire)
+    }
+
+    /// Restart decoders that died early (dropped connections). True once the end is reached.
+    pub fn tick(&mut self) -> bool {
+        let clock = self.clock();
+        let near_end = self.stream.duration > 0.0 && clock > self.stream.duration - 2.0;
+        let audio_done = self.shared.ended.load(Ordering::Acquire) && self.shared.starved.load(Ordering::Relaxed);
+        if audio_done {
+            if near_end || self.stream.live || self.stream.duration <= 0.0 {
+                return true;
+            }
+            if self.last_restart.elapsed() > Duration::from_secs(3) {
+                self.last_restart = Instant::now();
+                self.seek(clock);
+            }
+            return false;
+        }
+        let video_dead = self
+            .video
+            .as_ref()
+            .is_some_and(|v| v.done.load(Ordering::Acquire) && v.pending.is_empty());
+        if video_dead && !near_end && !self.stream.live && self.last_restart.elapsed() > Duration::from_secs(3) {
+            self.last_restart = Instant::now();
+            self.video = video_decoder(&self.stream, clock);
+        }
+        false
+    }
+}
+
+impl Drop for Playback {
+    fn drop(&mut self) {
+        // stop the reader of this generation
+        self.shared.generation.fetch_add(1, Ordering::AcqRel);
+        if let Some(mut a) = self.audio.take() {
+            let _ = a.kill();
+            let _ = a.wait();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picks_separate_video_and_audio() {
+        let v = serde_json::json!({
+            "duration": 3948.0, "is_live": false,
+            "requested_formats": [
+                {"url": "https://v", "vcodec": "avc1.64001F", "acodec": "none", "width": 1281, "height": 720, "fps": 24, "http_headers": {"User-Agent": "UA"}},
+                {"url": "https://a", "vcodec": "none", "acodec": "opus"}
+            ]
+        });
+        let s = parse_stream(&v).unwrap();
+        assert_eq!(s.video.as_deref(), Some("https://v"));
+        assert_eq!(s.audio, "https://a");
+        assert_eq!((s.width, s.height), (1280, 720));
+        assert_eq!(s.fps, 24.0);
+        assert_eq!(s.user_agent.as_deref(), Some("UA"));
+        let combined = serde_json::json!({"url": "https://b", "vcodec": "avc1", "width": 640, "height": 360, "is_live": true});
+        let s = parse_stream(&combined).unwrap();
+        assert_eq!(s.audio, "https://b");
+        assert_eq!(s.video.as_deref(), Some("https://b"));
+        assert!(s.live);
+    }
+
+    #[test]
+    fn clock_follows_played_frames_and_pauses() {
+        let sh = Shared {
+            epoch: Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
+            rate: 48_000,
+            generation: AtomicU64::new(1),
+            seen: AtomicU64::new(1),
+            base: AtomicU64::new(10.0f64.to_bits()),
+            paused: AtomicBool::new(false),
+            frozen: AtomicU64::new(0),
+            volume: AtomicU32::new(1.0f32.to_bits()),
+            ended: AtomicBool::new(false),
+            starved: AtomicBool::new(false),
+            record: Mutex::new(Record { before: 48_000, real: 4096, play_at: u64::MAX }),
+        };
+        // buffer not reached the speaker yet: 10 s base + 1 s played
+        assert!((sh.clock() - 11.0).abs() < 1e-9);
+        *sh.record.lock().unwrap() = Record { before: 48_000, real: 4800, play_at: 0 };
+        // long past play_at: capped at the buffer's real frames (0.1 s)
+        assert!((sh.clock() - 11.1).abs() < 1e-9);
+        f64_store(&sh.frozen, 3.0);
+        sh.paused.store(true, Ordering::Release);
+        assert_eq!(sh.clock(), 3.0);
+    }
+}

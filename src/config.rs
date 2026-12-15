@@ -1,0 +1,69 @@
+//! `~/.config/ytcli/config`: plain `key = value` lines.
+
+use std::path::PathBuf;
+use underlay::Style;
+
+pub const QUALITIES: [u32; 4] = [360, 480, 720, 1080];
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub volume: f32,
+    pub style: Style,
+    /// Tallest video yt-dlp may pick.
+    pub quality: u32,
+    /// Browser profile folder or cookies.txt to sign in with (default: found automatically).
+    pub cookies: Option<PathBuf>,
+}
+
+impl Default for Config {
+    fn default() -> Config {
+        Config {
+            volume: 0.8,
+            style: Style::Image,
+            quality: 720,
+            cookies: None,
+        }
+    }
+}
+
+pub fn dir() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("ytcli")
+}
+
+impl Config {
+    pub fn load() -> Config {
+        let mut c = Config::default();
+        let Ok(text) = std::fs::read_to_string(dir().join("config")) else {
+            return c;
+        };
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let v = v.trim();
+            match k.trim() {
+                "volume" => c.volume = v.parse::<f32>().map_or(c.volume, |x| x.clamp(0.0, 1.0)),
+                "style" => c.style = Style::from_name(v).unwrap_or(c.style),
+                "quality" => c.quality = v.parse().unwrap_or(c.quality),
+                "cookies" if !v.is_empty() => c.cookies = Some(PathBuf::from(v)),
+                _ => {}
+            }
+        }
+        c
+    }
+
+    pub fn save(&self) {
+        let dir = dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let text = format!(
+            "# ytcli settings\nvolume = {:.2}\nstyle = {}\nquality = {}\n# browser profile folder or cookies.txt (empty: found automatically)\ncookies = {}\n",
+            self.volume,
+            self.style.name(),
+            self.quality,
+            self.cookies.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
+        );
+        let _ = std::fs::write(dir.join("config"), text);
+    }
+}

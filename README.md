@@ -1,0 +1,60 @@
+# ytcli
+
+`yt` is a light terminal YouTube player. You browse your own feeds, and the
+video plays right in the terminal: in Ghostty, kitty and other terminals with
+kitty graphics it's the real picture, and elsewhere it falls back to text art
+drawn by [underlay](https://github.com/tarilka0gg/underlay).
+
+- **Your account, no password:** it reads the YouTube cookies of the
+  Firefox-family browser you're signed in with (Zen, Firefox, LibreWolf,
+  Floorp, Waterfox) at every start and keeps no copy. For other browsers,
+  export a Netscape `cookies.txt` to `~/.config/ytcli/cookies.txt`.
+- **Tabs:** Home, Subscriptions, Search, History, Watch later.
+- **Light:** the picture goes to the terminal through shared memory and the
+  terminal scales it, so `yt` itself uses ~3 % of one core at 720p. ffmpeg
+  decodes H.264 with a few threads (~7 %).
+- **Sound in the background:** leave the video with Esc and it keeps playing
+  as audio while you browse; `v` brings the picture back.
+
+Needs `yt-dlp` and `ffmpeg`.
+
+## Keys
+
+| List | |
+|---|---|
+| `enter` | play (or return to the playing video) |
+| `/` | search |
+| `1`–`5`, `tab` | tabs |
+| `j`/`k`, `↑`/`↓`, `g`/`G`, `ctrl-d`/`ctrl-u` | move |
+| `space` | pause / resume what's playing |
+| `v` | back to the video |
+| `x` | stop |
+| `r` | reload the tab |
+| `o` | open in the browser |
+| `q` | quit |
+
+| Video | |
+|---|---|
+| `space` | pause |
+| `←`/`→` | 5 s back / forward |
+| `↓`/`↑` | 1 min back / forward |
+| `+`/`-`, `m` | volume, mute |
+| `g`/`G` | picture style (image, half blocks, Braille, letters…) |
+| `r` | quality: up to 360p / 480p / 720p / 1080p |
+| `esc` | back to the list, sound keeps playing |
+| `q` | stop |
+
+## Settings
+
+`~/.config/ytcli/config` keeps volume, style, quality, and `cookies =`, which
+points at a browser profile folder or a cookies.txt when the automatic choice
+is wrong. `yt --cookies PATH` does the same for one run and `--no-login`
+browses without your account. `YT_GRAPHICS=none|direct|zlib|shm` overrides
+the terminal graphics detection and `YT_AUDIO_PERIOD` the audio period
+(default 4096 frames).
+
+`yt lofi beats` opens a search, `yt <link>` plays a video.
+
+## Licence
+
+MIT

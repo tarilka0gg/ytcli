@@ -1,0 +1,384 @@
+//! YouTube lists through InnerTube, the JSON API the website itself uses.
+
+use crate::cookies::Jar;
+use serde_json::{Value, json};
+use std::io::Read;
+use std::time::Duration;
+
+const ORIGIN: &str = "https://www.youtube.com";
+const CLIENT_VERSION: &str = "2.20251201.00.00";
+const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0";
+const MAX_BODY: u64 = 16 << 20;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Feed {
+    Home,
+    Subscriptions,
+    Search(String),
+    History,
+    Later,
+}
+
+impl Feed {
+    fn endpoint(&self) -> &'static str {
+        match self {
+            Feed::Search(_) => "search",
+            _ => "browse",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Video {
+    pub id: String,
+    pub title: String,
+    pub channel: String,
+    /// "12:34", "LIVE" or empty.
+    pub duration: String,
+    /// Views, age and the like, as YouTube words them.
+    pub info: String,
+}
+
+impl Video {
+    pub fn url(&self) -> String {
+        format!("https://www.youtube.com/watch?v={}", self.id)
+    }
+
+    pub fn thumbnail(&self) -> String {
+        format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", self.id)
+    }
+}
+
+#[derive(Default, Debug)]
+pub struct Page {
+    pub videos: Vec<Video>,
+    pub next: Option<String>,
+    pub logged_in: bool,
+}
+
+#[derive(Clone)]
+pub struct Client {
+    agent: ureq::Agent,
+    jar: Option<Jar>,
+}
+
+impl Client {
+    pub fn new(jar: Option<Jar>) -> Client {
+        let agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_global(Some(Duration::from_secs(30)))
+            .user_agent(USER_AGENT)
+            .build()
+            .new_agent();
+        Client { agent, jar }
+    }
+
+    pub fn jar(&self) -> Option<&Jar> {
+        self.jar.as_ref()
+    }
+
+    fn auth(&self) -> Option<(String, String)> {
+        let jar = self.jar.as_ref()?;
+        let sapisid = jar.get("SAPISID").or(jar.get("__Secure-3PAPISID"))?;
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let hash = sha1_smol::Sha1::from(format!("{ts} {sapisid} {ORIGIN}")).digest().to_string();
+        Some((format!("SAPISIDHASH {ts}_{hash}"), jar.header()))
+    }
+
+    fn post(&self, endpoint: &str, mut body: Value) -> Result<Value, String> {
+        body["context"] = json!({
+            "client": { "clientName": "WEB", "clientVersion": CLIENT_VERSION, "hl": "en" }
+        });
+        let url = format!("{ORIGIN}/youtubei/v1/{endpoint}?prettyPrint=false");
+        let mut req = self
+            .agent
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("Origin", ORIGIN)
+            .header("X-Youtube-Client-Name", "1")
+            .header("X-Youtube-Client-Version", CLIENT_VERSION);
+        if let Some((auth, cookie)) = self.auth() {
+            req = req
+                .header("Authorization", &auth)
+                .header("Cookie", &cookie)
+                .header("X-Goog-AuthUser", "0");
+        }
+        let mut response = req
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .send(body.to_string())
+            .map_err(|_| "YouTube is unreachable. Check your internet".to_string())?;
+        let status = response.status().as_u16();
+        let mut bytes = Vec::new();
+        response
+            .body_mut()
+            .as_reader()
+            .take(MAX_BODY)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "Could not read the YouTube response".to_string())?;
+        if !(200..300).contains(&status) {
+            return Err(format!("YouTube answered HTTP {status}"));
+        }
+        serde_json::from_slice(&bytes).map_err(|_| "YouTube sent something unreadable".into())
+    }
+
+    /// One page of `feed`; pass the previous page's `next` to continue.
+    pub fn page(&self, feed: &Feed, next: Option<&str>) -> Result<Page, String> {
+        let body = match (next, feed) {
+            (Some(token), _) => json!({ "continuation": token }),
+            (None, Feed::Search(q)) => json!({ "query": q }),
+            (None, Feed::Home) => json!({ "browseId": "FEwhat_to_watch" }),
+            (None, Feed::Subscriptions) => json!({ "browseId": "FEsubscriptions" }),
+            (None, Feed::History) => json!({ "browseId": "FEhistory" }),
+            (None, Feed::Later) => json!({ "browseId": "VLWL" }),
+        };
+        let value = self.post(feed.endpoint(), body)?;
+        Ok(parse_page(&value))
+    }
+
+    /// Picture bytes (thumbnails).
+    pub fn get_bytes(&self, url: &str) -> Result<Vec<u8>, String> {
+        let mut response = self
+            .agent
+            .get(url)
+            .call()
+            .map_err(|e| format!("thumbnail: {e}"))?;
+        let mut bytes = Vec::new();
+        response
+            .body_mut()
+            .as_reader()
+            .take(4 << 20)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("thumbnail: {e}"))?;
+        Ok(bytes)
+    }
+}
+
+pub fn parse_page(value: &Value) -> Page {
+    let mut page = Page {
+        logged_in: logged_in(value),
+        ..Page::default()
+    };
+    collect(value, &mut page);
+    let mut seen = std::collections::HashSet::new();
+    page.videos.retain(|v| seen.insert(v.id.clone()));
+    page
+}
+
+fn logged_in(value: &Value) -> bool {
+    value["responseContext"]["serviceTrackingParams"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|s| s["params"].as_array().into_iter().flatten())
+        .any(|p| p["key"] == "logged_in" && p["value"] == "1")
+}
+
+/// Text from `{simpleText}`, `{runs: [{text}]}` or `{content}`.
+fn text(v: &Value) -> String {
+    if let Some(s) = v["simpleText"].as_str().or(v["content"].as_str()) {
+        return s.to_string();
+    }
+    v["runs"]
+        .as_array()
+        .map(|runs| runs.iter().filter_map(|r| r["text"].as_str()).collect())
+        .unwrap_or_default()
+}
+
+fn collect(v: &Value, page: &mut Page) {
+    match v {
+        Value::Object(map) => {
+            if let Some(l) = map.get("lockupViewModel") {
+                page.videos.extend(lockup(l));
+                return;
+            }
+            if let Some(r) = map.get("videoRenderer") {
+                page.videos.extend(video_renderer(r));
+                return;
+            }
+            if let Some(r) = map.get("playlistVideoRenderer") {
+                page.videos.extend(video_renderer(r));
+                return;
+            }
+            if let Some(c) = map.get("continuationItemRenderer") {
+                let token = c["continuationEndpoint"]["continuationCommand"]["token"]
+                    .as_str()
+                    .or(c["button"]["buttonRenderer"]["command"]["continuationCommand"]["token"]
+                        .as_str());
+                if let Some(t) = token {
+                    page.next = Some(t.to_string());
+                }
+                return;
+            }
+            for (key, child) in map {
+                // shorts are vertical clips; side panels repeat items
+                if key == "shortsLockupViewModel" || key == "reelShelfRenderer" {
+                    continue;
+                }
+                collect(child, page);
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|c| collect(c, page)),
+        _ => {}
+    }
+}
+
+fn lockup(l: &Value) -> Option<Video> {
+    if l["contentType"].as_str() != Some("LOCKUP_CONTENT_TYPE_VIDEO") {
+        return None;
+    }
+    let id = l["contentId"].as_str()?.to_string();
+    let meta = &l["metadata"]["lockupMetadataViewModel"];
+    let title = text(&meta["title"]);
+    let rows = meta["metadata"]["contentMetadataViewModel"]["metadataRows"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let parts = |row: &Value| -> Vec<String> {
+        row["metadataParts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|p| text(&p["text"]))
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    let channel = rows
+        .first()
+        .and_then(|r| parts(r).into_iter().next())
+        .unwrap_or_default();
+    let info = rows
+        .iter()
+        .skip(1)
+        .flat_map(parts)
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let mut duration = String::new();
+    find_badge(&l["contentImage"], &mut duration);
+    Some(Video {
+        id,
+        title,
+        channel,
+        duration,
+        info,
+    })
+}
+
+fn find_badge(v: &Value, out: &mut String) {
+    if !out.is_empty() {
+        return;
+    }
+    match v {
+        Value::Object(map) => {
+            if let Some(b) = map.get("thumbnailBadgeViewModel")
+                && let Some(t) = b["text"].as_str()
+            {
+                *out = t.to_string();
+                return;
+            }
+            map.values().for_each(|c| find_badge(c, out));
+        }
+        Value::Array(items) => items.iter().for_each(|c| find_badge(c, out)),
+        _ => {}
+    }
+}
+
+fn video_renderer(r: &Value) -> Option<Video> {
+    let id = r["videoId"].as_str()?.to_string();
+    let channel = [&r["ownerText"], &r["longBylineText"], &r["shortBylineText"]]
+        .into_iter()
+        .map(text)
+        .find(|s| !s.is_empty())
+        .unwrap_or_default();
+    let mut duration = text(&r["lengthText"]);
+    if duration.is_empty() {
+        find_badge(&r["thumbnailOverlays"], &mut duration);
+        if duration.is_empty()
+            && r["badges"].to_string().contains("LIVE")
+        {
+            duration = "LIVE".into();
+        }
+    }
+    let info = [
+        text(&r["shortViewCountText"]),
+        text(&r["publishedTimeText"]),
+        text(&r["videoInfo"]),
+    ]
+    .into_iter()
+    .filter(|s| !s.is_empty())
+    .collect::<Vec<_>>()
+    .join(" · ");
+    Some(Video {
+        id,
+        title: text(&r["title"]),
+        channel,
+        duration,
+        info,
+    })
+}
+
+/// The video id in a YouTube link (or a bare id).
+pub fn video_id(arg: &str) -> Option<String> {
+    let ok = |s: &str| s.len() == 11 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if ok(arg) {
+        return Some(arg.to_string());
+    }
+    let rest = arg
+        .split_once("v=")
+        .map(|(_, r)| r)
+        .or_else(|| arg.split_once("youtu.be/").map(|(_, r)| r))
+        .or_else(|| arg.split_once("/shorts/").map(|(_, r)| r))
+        .or_else(|| arg.split_once("/live/").map(|(_, r)| r))?;
+    let id: String = rest.chars().take(11).collect();
+    ok(&id).then_some(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_lockups_renderers_and_continuation() {
+        let v = json!({
+            "responseContext": {"serviceTrackingParams": [{"service": "GFEEDBACK", "params": [{"key": "logged_in", "value": "1"}]}]},
+            "contents": [
+                {"richItemRenderer": {"content": {"lockupViewModel": {
+                    "contentId": "w_CN3A8yJNE", "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                    "contentImage": {"thumbnailViewModel": {"overlays": [{"thumbnailBottomOverlayViewModel": {"badges": [{"thumbnailBadgeViewModel": {"text": "30:45"}}]}}]}},
+                    "metadata": {"lockupMetadataViewModel": {"title": {"content": "A title"},
+                        "metadata": {"contentMetadataViewModel": {"metadataRows": [
+                            {"metadataParts": [{"text": {"content": "Channel"}}]},
+                            {"metadataParts": [{"text": {"content": "951K views"}}, {"text": {"content": "15 hours ago"}}]}]}}}}}}}},
+                {"lockupViewModel": {"contentId": "PLx", "contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST"}},
+                {"videoRenderer": {"videoId": "inmtIsvuLQ0", "title": {"runs": [{"text": "lofi"}]},
+                    "ownerText": {"runs": [{"text": "Lofi Girl"}]}, "lengthText": {"simpleText": "1:05:48"},
+                    "viewCountText": {"simpleText": "104,302 views"}, "shortViewCountText": {"simpleText": "104K views"},
+                    "publishedTimeText": {"simpleText": "16 hours ago"}}},
+                {"shortsLockupViewModel": {"videoRenderer": {"videoId": "shortshort1"}}},
+                {"continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": "TOKEN"}}}}
+            ]
+        });
+        let page = parse_page(&v);
+        assert!(page.logged_in);
+        assert_eq!(page.next.as_deref(), Some("TOKEN"));
+        assert_eq!(page.videos.len(), 2);
+        assert_eq!(page.videos[0].title, "A title");
+        assert_eq!(page.videos[0].channel, "Channel");
+        assert_eq!(page.videos[0].duration, "30:45");
+        assert_eq!(page.videos[0].info, "951K views · 15 hours ago");
+        assert_eq!(page.videos[1].channel, "Lofi Girl");
+        assert_eq!(page.videos[1].duration, "1:05:48");
+        assert_eq!(page.videos[1].info, "104K views · 16 hours ago");
+    }
+
+    #[test]
+    fn video_ids_from_links() {
+        assert_eq!(video_id("https://www.youtube.com/watch?v=inmtIsvuLQ0&t=3").as_deref(), Some("inmtIsvuLQ0"));
+        assert_eq!(video_id("https://youtu.be/inmtIsvuLQ0").as_deref(), Some("inmtIsvuLQ0"));
+        assert_eq!(video_id("inmtIsvuLQ0").as_deref(), Some("inmtIsvuLQ0"));
+        assert_eq!(video_id("lofi beats"), None);
+    }
+}

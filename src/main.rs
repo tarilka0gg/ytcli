@@ -1,0 +1,978 @@
+//! yt: a light terminal YouTube player.
+
+mod config;
+mod cookies;
+mod player;
+mod yt;
+
+use config::{Config, QUALITIES};
+use image::RgbaImage;
+use player::{Playback, Stream};
+use std::collections::HashMap;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+use underlay::kitty::Kitty;
+use underlay::term::{self, Key};
+use underlay::{Options, Style};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use yt::{Client, Feed, Page, Video};
+
+const TAB_NAMES: [&str; 5] = ["Home", "Subscriptions", "Search", "History", "Watch later"];
+const VIDEO_ID: u32 = 1;
+const THUMB_ID: u32 = 2;
+
+const DIM: &str = "\x1b[38;2;140;140;150m";
+const ACCENT: &str = "\x1b[38;2;255;80;80m";
+const SELECT_BG: &str = "\x1b[48;2;45;45;58m";
+
+enum Msg {
+    Page {
+        tab: usize,
+        feed: Feed,
+        more: bool,
+        page: Result<Page, String>,
+    },
+    Thumb {
+        id: String,
+        image: Option<Arc<RgbaImage>>,
+    },
+    Resolved {
+        video: Video,
+        at: f64,
+        result: Result<Stream, String>,
+    },
+}
+
+struct Tab {
+    feed: Feed,
+    videos: Vec<Video>,
+    next: Option<String>,
+    selected: usize,
+    scroll: usize,
+    loading: bool,
+    loaded: bool,
+    error: Option<String>,
+}
+
+impl Tab {
+    fn new(feed: Feed) -> Tab {
+        Tab {
+            feed,
+            videos: Vec::new(),
+            next: None,
+            selected: 0,
+            scroll: 0,
+            loading: false,
+            loaded: false,
+            error: None,
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum View {
+    List,
+    Player,
+}
+
+struct App {
+    config: Config,
+    client: Client,
+    tabs: Vec<Tab>,
+    tab: usize,
+    view: View,
+    input: Option<String>,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    playing: Option<(Video, Playback)>,
+    resolving: Option<(String, String)>,
+    thumbs: HashMap<String, Option<Arc<RgbaImage>>>,
+    thumb_asked: Option<(String, Instant)>,
+    status: Option<(String, Instant)>,
+    cell: (u16, u16),
+    video_kitty: Option<Kitty>,
+    thumb_kitty: Option<Kitty>,
+    thumb_shown: bool,
+    video_shown: bool,
+    last_frame: Option<RgbaImage>,
+    cookie_file: Option<PathBuf>,
+    muted_from: Option<f32>,
+    dirty: bool,
+    quit: bool,
+}
+
+fn now_secs(d: f64) -> String {
+    let s = d.max(0.0) as u64;
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+/// `s` cut or padded to exactly `width` columns.
+fn fit(s: &str, width: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0;
+    let total = s.width();
+    for ch in s.chars() {
+        let w = ch.width().unwrap_or(0);
+        if total > width && used + w + 1 > width {
+            if used < width {
+                out.push('…');
+                used += 1;
+            }
+            break;
+        }
+        if used + w > width {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.extend(std::iter::repeat_n(' ', width.saturating_sub(used)));
+    out
+}
+
+/// Word-wrapped lines no wider than `width`.
+fn wrap(s: &str, width: usize, max_lines: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in s.split_whitespace() {
+        if !line.is_empty() && line.width() + 1 + word.width() > width {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    if lines.len() > max_lines {
+        lines.truncate(max_lines);
+        if let Some(last) = lines.last_mut() {
+            last.push_str(" …");
+        }
+    }
+    lines.into_iter().map(|l| fit(&l, width).trim_end().to_string()).collect()
+}
+
+impl App {
+    fn say(&mut self, text: impl Into<String>) {
+        self.status = Some((text.into(), Instant::now()));
+        self.dirty = true;
+    }
+
+    fn load(&mut self, tab: usize, more: bool) {
+        let t = &mut self.tabs[tab];
+        if t.loading || (more && t.next.is_none()) {
+            return;
+        }
+        if let Feed::Search(q) = &t.feed
+            && q.is_empty()
+        {
+            return;
+        }
+        let needs_login = matches!(t.feed, Feed::Subscriptions | Feed::History | Feed::Later);
+        if needs_login && self.client.jar().is_none() {
+            t.error = Some(
+                "Not signed in. Sign in to YouTube in Firefox or Zen, or put a cookies.txt in ~/.config/ytcli/".into(),
+            );
+            t.loaded = true;
+            self.dirty = true;
+            return;
+        }
+        t.loading = true;
+        let (client, tx, feed) = (self.client.clone(), self.tx.clone(), t.feed.clone());
+        let next = if more { t.next.clone() } else { None };
+        std::thread::spawn(move || {
+            let page = client.page(&feed, next.as_deref());
+            let _ = tx.send(Msg::Page { tab, feed, more, page });
+        });
+        self.dirty = true;
+    }
+
+    fn play(&mut self, video: Video, at: f64) {
+        self.resolving = Some((video.id.clone(), video.title.clone()));
+        let (tx, quality) = (self.tx.clone(), self.config.quality);
+        let jar = self.client.jar().cloned();
+        let cookie_file = self.cookie_file.clone();
+        std::thread::spawn(move || {
+            let mut result = player::resolve(&video.id, quality, None);
+            // age-restricted or members-only: try again signed in
+            if result.is_err()
+                && let (Some(jar), Some(path)) = (jar, cookie_file)
+                && jar.write_netscape(&path).is_ok()
+            {
+                result = player::resolve(&video.id, quality, Some(&path));
+            }
+            let _ = tx.send(Msg::Resolved { video, at, result });
+        });
+        self.dirty = true;
+    }
+
+    fn want_thumb(&mut self) {
+        let Some(v) = self.tabs[self.tab].videos.get(self.tabs[self.tab].selected) else {
+            return;
+        };
+        if self.thumbs.contains_key(&v.id) {
+            return;
+        }
+        if self.thumb_asked.as_ref().is_some_and(|(id, _)| *id == v.id) {
+            return;
+        }
+        self.thumb_asked = Some((v.id.clone(), Instant::now()));
+    }
+
+    /// Fetch the asked thumbnail once the selection stayed on it briefly.
+    fn fetch_thumb(&mut self) {
+        let Some((id, at)) = self.thumb_asked.clone() else { return };
+        if at.elapsed() < Duration::from_millis(120) || self.thumbs.contains_key(&id) {
+            return;
+        }
+        self.thumb_asked = None;
+        self.thumbs.insert(id.clone(), None);
+        if self.thumbs.len() > 200 {
+            let keep = id.clone();
+            self.thumbs.retain(|k, _| *k == keep);
+        }
+        let (client, tx) = (self.client.clone(), self.tx.clone());
+        let url = Video { id: id.clone(), ..Video::default() }.thumbnail();
+        std::thread::spawn(move || {
+            let image = client
+                .get_bytes(&url)
+                .ok()
+                .and_then(|b| image::load_from_memory(&b).ok())
+                .map(|i| Arc::new(i.to_rgba8()));
+            let _ = tx.send(Msg::Thumb { id, image });
+        });
+    }
+
+    fn handle(&mut self, msg: Msg) {
+        match msg {
+            Msg::Page { tab, feed, more, page } => {
+                let t = &mut self.tabs[tab];
+                if t.feed != feed {
+                    return;
+                }
+                t.loading = false;
+                t.loaded = true;
+                match page {
+                    Ok(p) => {
+                        t.error = None;
+                        if more {
+                            let have: std::collections::HashSet<String> =
+                                t.videos.iter().map(|v| v.id.clone()).collect();
+                            t.videos.extend(p.videos.into_iter().filter(|v| !have.contains(&v.id)));
+                        } else {
+                            t.videos = p.videos;
+                            t.selected = 0;
+                            t.scroll = 0;
+                        }
+                        t.next = p.next;
+                        if t.videos.is_empty() {
+                            t.error = Some(if !p.logged_in && self.client.jar().is_some() {
+                                "YouTube did not accept the browser login (signed out there?)".into()
+                            } else {
+                                "Nothing here".into()
+                            });
+                        }
+                    }
+                    Err(e) => t.error = Some(e),
+                }
+                if tab == self.tab {
+                    self.want_thumb();
+                }
+            }
+            Msg::Thumb { id, image } => {
+                self.thumbs.insert(id, image);
+            }
+            Msg::Resolved { mut video, at, result } => {
+                if self.resolving.as_ref().map(|(id, _)| id) != Some(&video.id) {
+                    return;
+                }
+                self.resolving = None;
+                match result {
+                    Ok(stream) => {
+                        self.playing = None;
+                        if video.title.is_empty() || video.title == video.id {
+                            video.title = stream.title.clone();
+                            video.channel = stream.channel.clone();
+                        }
+                        match Playback::start(stream, at, self.config.volume, true) {
+                            Ok(p) => {
+                                self.playing = Some((video, p));
+                                self.last_frame = None;
+                                self.view = View::Player;
+                            }
+                            Err(e) => self.say(e),
+                        }
+                    }
+                    Err(e) => self.say(e),
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn set_volume(&mut self, v: f32) {
+        self.config.volume = v.clamp(0.0, 1.0);
+        self.muted_from = None;
+        if let Some((_, p)) = &self.playing {
+            p.set_volume(self.config.volume);
+        }
+        self.say(format!("volume {:.0}%", self.config.volume * 100.0));
+    }
+
+    fn show_list(&mut self) {
+        self.view = View::List;
+        if let Some((_, p)) = &mut self.playing {
+            p.set_video(false);
+        }
+        if let (Some((_, p)), Some(f)) = (self.playing.as_ref(), self.last_frame.take()) {
+            p.recycle(f.into_raw());
+        }
+        self.dirty = true;
+    }
+
+    fn show_player(&mut self) {
+        if let Some((_, p)) = &mut self.playing {
+            p.set_video(true);
+            self.view = View::Player;
+            self.dirty = true;
+        }
+    }
+
+    fn key(&mut self, key: Key) {
+        if key == Key::CtrlC {
+            self.quit = true;
+            return;
+        }
+        if let Some(input) = &mut self.input {
+            match key {
+                Key::Enter => {
+                    let q = input.trim().to_string();
+                    self.input = None;
+                    if !q.is_empty() {
+                        self.tab = 2;
+                        self.tabs[2] = Tab::new(Feed::Search(q));
+                        self.load(2, false);
+                    }
+                }
+                Key::Esc => self.input = None,
+                Key::Char('\u{7f}' | '\u{8}') => {
+                    input.pop();
+                }
+                Key::Char('\u{15}') => input.clear(),
+                Key::Char(c) if !c.is_control() => input.push(c),
+                _ => {}
+            }
+            self.dirty = true;
+            return;
+        }
+        match self.view {
+            View::Player => self.player_key(key),
+            View::List => self.list_key(key),
+        }
+        self.dirty = true;
+    }
+
+    fn player_key(&mut self, key: Key) {
+        let Some((video, p)) = &mut self.playing else {
+            self.view = View::List;
+            return;
+        };
+        let clock = p.clock();
+        match key {
+            Key::Char(' ' | 'p') => {
+                let paused = !p.paused();
+                p.set_paused(paused);
+            }
+            Key::Left | Key::Char('h') => p.seek(clock - 5.0),
+            Key::Right | Key::Char('l') => p.seek(clock + 5.0),
+            Key::Down | Key::Char('j') => p.seek(clock - 60.0),
+            Key::Up | Key::Char('k') => p.seek(clock + 60.0),
+            Key::Char('+' | '=' | '0') => self.set_volume(self.config.volume + 0.05),
+            Key::Char('-' | '9') => self.set_volume(self.config.volume - 0.05),
+            Key::Char('m') => match self.muted_from.take() {
+                Some(v) => self.set_volume(v),
+                None => {
+                    let v = self.config.volume;
+                    self.set_volume(0.0);
+                    self.muted_from = Some(v);
+                }
+            },
+            Key::Char('g') | Key::Tab => {
+                self.config.style = self.config.style.next();
+                self.say(format!("style: {}", self.config.style.name()));
+            }
+            Key::Char('G') | Key::BackTab => {
+                self.config.style = self.config.style.previous();
+                self.say(format!("style: {}", self.config.style.name()));
+            }
+            Key::Char('r') => {
+                let i = QUALITIES.iter().position(|q| *q == self.config.quality).map_or(2, |i| (i + 1) % QUALITIES.len());
+                self.config.quality = QUALITIES[i];
+                let (video, at) = (video.clone(), clock);
+                self.say(format!("quality: up to {}p", self.config.quality));
+                self.play(video, at);
+            }
+            Key::Char('o') => open_in_browser(&video.url()),
+            Key::Esc | Key::Char('b' | '\u{7f}') => self.show_list(),
+            Key::Char('q' | 'x') => {
+                self.playing = None;
+                self.last_frame = None;
+                self.view = View::List;
+            }
+            _ => {}
+        }
+    }
+
+    fn list_key(&mut self, key: Key) {
+        let rows_per_page = 8;
+        let t = &mut self.tabs[self.tab];
+        let len = t.videos.len();
+        match key {
+            Key::Char('q') => self.quit = true,
+            Key::Char(c @ '1'..='5') => self.switch_tab(c as usize - '1' as usize),
+            Key::Tab => self.switch_tab((self.tab + 1) % TAB_NAMES.len()),
+            Key::BackTab => self.switch_tab((self.tab + TAB_NAMES.len() - 1) % TAB_NAMES.len()),
+            Key::Down | Key::Char('j') => t.selected = (t.selected + 1).min(len.saturating_sub(1)),
+            Key::Up | Key::Char('k') => t.selected = t.selected.saturating_sub(1),
+            Key::Char('\u{4}') => t.selected = (t.selected + rows_per_page).min(len.saturating_sub(1)),
+            Key::Char('\u{15}') => t.selected = t.selected.saturating_sub(rows_per_page),
+            Key::Char('g') => t.selected = 0,
+            Key::Char('G') => t.selected = len.saturating_sub(1),
+            Key::Char('/' | 's') => self.input = Some(String::new()),
+            Key::Char('r') => {
+                let tab = self.tab;
+                self.tabs[tab].loading = false;
+                self.load(tab, false);
+            }
+            Key::Enter | Key::Right | Key::Char('l') => {
+                if let Some(v) = t.videos.get(t.selected).cloned() {
+                    if self.playing.as_ref().is_some_and(|(p, _)| p.id == v.id) {
+                        self.show_player();
+                    } else {
+                        self.play(v, 0.0);
+                    }
+                }
+            }
+            Key::Char('v') => self.show_player(),
+            Key::Char(' ') => {
+                if let Some((_, p)) = &mut self.playing {
+                    let paused = !p.paused();
+                    p.set_paused(paused);
+                }
+            }
+            Key::Char('x') => self.playing = None,
+            Key::Char('+' | '=' | '0') => self.set_volume(self.config.volume + 0.05),
+            Key::Char('-' | '9') => self.set_volume(self.config.volume - 0.05),
+            Key::Char('o') => {
+                if let Some(v) = t.videos.get(t.selected) {
+                    open_in_browser(&v.url());
+                }
+            }
+            _ => {}
+        }
+        let t = &self.tabs[self.tab];
+        if t.selected + 5 >= t.videos.len() && t.next.is_some() {
+            let tab = self.tab;
+            self.load(tab, true);
+        }
+        self.want_thumb();
+    }
+
+    fn switch_tab(&mut self, tab: usize) {
+        self.tab = tab;
+        if tab == 2 && matches!(&self.tabs[2].feed, Feed::Search(q) if q.is_empty()) {
+            self.input = Some(String::new());
+        } else if !self.tabs[tab].loaded {
+            self.load(tab, false);
+        }
+        self.want_thumb();
+    }
+
+    // ------------------------------------------------------------ drawing
+
+    fn status_line(&self, cols: usize) -> String {
+        if let Some(input) = &self.input {
+            return format!("\x1b[0m Search: {input}\x1b[7m \x1b[0m{}", " ".repeat(cols.saturating_sub(input.width() + 10)));
+        }
+        let mut left = String::new();
+        if let Some((_, title)) = &self.resolving {
+            left = format!("loading {title}…");
+        } else if let Some((text, at)) = &self.status
+            && at.elapsed() < Duration::from_secs(4)
+        {
+            left = text.clone();
+        } else if let Some((v, p)) = &self.playing {
+            let icon = if p.paused() { "❚❚" } else { "▶" };
+            let total = if p.stream.live { "live".into() } else { now_secs(p.stream.duration) };
+            left = format!("{icon} {}  {} / {}", v.title, now_secs(p.clock()), total);
+        }
+        let hints = match self.view {
+            View::List => "enter play  / search  1-5 tabs  v video  space pause  o browser  q quit",
+            View::Player => "space pause  ←→ 5s  ↑↓ 1m  +- vol  g style  r quality  esc list  q stop",
+        };
+        let hints_w = hints.width();
+        if left.is_empty() {
+            return format!("{DIM}{}\x1b[0m", fit(&format!(" {hints}"), cols));
+        }
+        if cols > hints_w + 20 {
+            let lw = cols - hints_w - 2;
+            format!(" {}{DIM}{hints} \x1b[0m", fit(&left, lw))
+        } else {
+            format!(" {}", fit(&left, cols.saturating_sub(1)))
+        }
+    }
+
+    fn draw_list(&mut self, out: &mut Vec<u8>, size: term::Size) {
+        let (cols, rows) = (usize::from(size.cols), usize::from(size.rows));
+        if let Some(k) = &self.video_kitty
+            && self.video_shown
+        {
+            k.delete(out);
+            self.video_shown = false;
+        }
+        out.extend_from_slice(b"\x1b[0m\x1b[2J\x1b[H");
+        // tab bar
+        let mut bar = String::from(" ");
+        for (i, name) in TAB_NAMES.iter().enumerate() {
+            if i == self.tab {
+                bar.push_str(&format!("\x1b[1m{ACCENT}{} {name}\x1b[0m   ", i + 1));
+            } else {
+                bar.push_str(&format!("{DIM}{} {name}\x1b[0m   ", i + 1));
+            }
+        }
+        out.extend_from_slice(bar.as_bytes());
+        let account = match self.client.jar() {
+            Some(jar) => {
+                let src = jar.source.to_lowercase();
+                let from = ["zen", "librewolf", "floorp", "waterfox", "firefox"]
+                    .into_iter()
+                    .find(|b| src.contains(b))
+                    .unwrap_or("cookies.txt");
+                format!("● signed in · {from}")
+            }
+            None => "○ not signed in".to_string(),
+        };
+        let _ = write!(out, "\x1b[1;{}H{DIM}{account}\x1b[0m", cols.saturating_sub(account.width()));
+
+        let preview = cols >= 90 && rows >= 14;
+        let pane = if preview { (cols * 2 / 5).min(64) } else { 0 };
+        let list_w = cols - pane - usize::from(preview);
+        let body = rows.saturating_sub(3);
+        let per_page = (body / 3).max(1);
+        let t = &mut self.tabs[self.tab];
+        if t.selected < t.scroll {
+            t.scroll = t.selected;
+        }
+        if t.selected >= t.scroll + per_page {
+            t.scroll = t.selected + 1 - per_page;
+        }
+        let playing_id = self.playing.as_ref().map(|(v, _)| v.id.clone());
+        if t.videos.is_empty() {
+            let msg = if t.loading {
+                "loading…".to_string()
+            } else if let Some(e) = &t.error {
+                e.clone()
+            } else if matches!(&t.feed, Feed::Search(q) if q.is_empty()) {
+                "Press / to search".into()
+            } else {
+                String::new()
+            };
+            for (i, line) in wrap(&msg, list_w.saturating_sub(4), 4).iter().enumerate() {
+                let _ = write!(out, "\x1b[{};3H{DIM}{line}\x1b[0m", 3 + i);
+            }
+        }
+        for (i, v) in t.videos.iter().enumerate().skip(t.scroll).take(per_page) {
+            let row = 3 + (i - t.scroll) * 3;
+            let selected = i == t.selected;
+            let bg = if selected { SELECT_BG } else { "" };
+            let mark = if playing_id.as_deref() == Some(&v.id) {
+                format!("{ACCENT}▶ ")
+            } else if selected {
+                format!("{ACCENT}▌ ")
+            } else {
+                "  ".into()
+            };
+            let dur = if v.duration.is_empty() { String::new() } else { format!(" {}", v.duration) };
+            let tw = list_w.saturating_sub(3 + dur.width());
+            let _ = write!(out, "\x1b[{row};1H{bg}{mark}\x1b[0m{bg}\x1b[1m{}\x1b[0m{bg}{DIM}{dur} \x1b[0m", fit(&v.title, tw));
+            let sub = if v.info.is_empty() { v.channel.clone() } else { format!("{} · {}", v.channel, v.info) };
+            let _ = write!(out, "\x1b[{};1H{bg}  {DIM}{}\x1b[0m", row + 1, fit(&sub, list_w.saturating_sub(2)));
+        }
+        if t.loading && !t.videos.is_empty() {
+            let _ = write!(out, "\x1b[{};3H{DIM}loading more…\x1b[0m", rows - 1);
+        }
+
+        // preview pane
+        let selected = t.videos.get(t.selected).cloned();
+        let mut placed = false;
+        if preview && let Some(v) = selected {
+            let col = list_w + 2;
+            let w = pane.saturating_sub(2).max(10);
+            let (cw, ch) = (f32::from(self.cell.0), f32::from(self.cell.1));
+            let h = ((w as f32 * cw * 9.0 / 16.0) / ch).round().max(3.0) as usize;
+            let h = h.min(rows.saturating_sub(12));
+            if let Some(Some(img)) = self.thumbs.get(&v.id) {
+                match &mut self.thumb_kitty {
+                    Some(k) => {
+                        let _ = k.place(out, img, col as u16 - 1, 2, w as u16, h as u16, false);
+                        placed = true;
+                    }
+                    None => {
+                        let opts = Options::new(w as u16, h as u16, self.cell);
+                        let frame = underlay::render(img, Style::Half, &opts);
+                        frame.write_text(out, col as u16 - 1, 2);
+                    }
+                }
+            }
+            let mut row = 3 + h + 1;
+            for line in wrap(&v.title, w, 3) {
+                let _ = write!(out, "\x1b[{row};{col}H\x1b[1m{line}\x1b[0m");
+                row += 1;
+            }
+            row += 1;
+            let _ = write!(out, "\x1b[{row};{col}H{ACCENT}{}\x1b[0m", fit(&v.channel, w).trim_end());
+            row += 1;
+            for line in wrap(&[v.duration.as_str(), v.info.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · "), w, 2) {
+                let _ = write!(out, "\x1b[{row};{col}H{DIM}{line}\x1b[0m");
+                row += 1;
+            }
+        }
+        if !placed
+            && self.thumb_shown
+            && let Some(k) = &self.thumb_kitty
+        {
+            k.delete(out);
+        }
+        self.thumb_shown = placed;
+        let _ = write!(out, "\x1b[{rows};1H{}", self.status_line(cols));
+    }
+
+    /// Video frame (when given) and the status line.
+    fn draw_player(&mut self, out: &mut Vec<u8>, size: term::Size, full: bool, picture: bool) {
+        let (cols, rows) = (size.cols, size.rows);
+        if self.thumb_shown
+            && let Some(k) = &self.thumb_kitty
+        {
+            k.delete(out);
+            self.thumb_shown = false;
+        }
+        let area_rows = rows.saturating_sub(1).max(1);
+        let style = if self.video_kitty.is_some() { self.config.style } else { self.config.style.fallback() };
+        if full {
+            out.extend_from_slice(b"\x1b[0m\x1b[2J");
+        }
+        if !picture && !full {
+        } else if let Some(img) = &self.last_frame {
+            if style == Style::Image && let Some(k) = &mut self.video_kitty {
+                // the frame itself, scaled by the terminal: no work per pixel here
+                let (iw, ih) = img.dimensions();
+                let (cw, ch) = (f32::from(self.cell.0), f32::from(self.cell.1));
+                let (aw, ah) = (f32::from(cols) * cw, f32::from(area_rows) * ch);
+                let scale = (aw / iw as f32).min(ah / ih as f32);
+                let c = ((iw as f32 * scale / cw).round() as u16).clamp(1, cols);
+                let r = ((ih as f32 * scale / ch).round() as u16).clamp(1, area_rows);
+                let _ = k.place(out, img, (cols - c) / 2, (area_rows - r) / 2, c, r, true);
+                self.video_shown = true;
+            } else {
+                let mut opts = Options::new(cols, area_rows, self.cell);
+                opts.max_layer_pixels = 2_000_000;
+                let frame = underlay::render(img, style, &opts);
+                match (&frame.layer, &mut self.video_kitty) {
+                    (Some(layer), Some(k)) => {
+                        let _ = k.place(out, layer, 0, 0, frame.cols, frame.layer_rows, true);
+                        self.video_shown = true;
+                    }
+                    (None, Some(k)) if self.video_shown => {
+                        k.delete(out);
+                        self.video_shown = false;
+                    }
+                    _ => {}
+                }
+                frame.write_text(out, 0, 0);
+            }
+        } else if full {
+            let msg = match &self.playing {
+                Some((_, p)) if !p.has_video() => "(no picture)",
+                _ => "loading…",
+            };
+            let _ = write!(out, "\x1b[{};{}H{DIM}{msg}\x1b[0m", area_rows / 2 + 1, (cols as usize).saturating_sub(msg.len()) / 2 + 1);
+        }
+        let line = self.player_bar(usize::from(cols));
+        let _ = write!(out, "\x1b[{rows};1H\x1b[0m{line}");
+    }
+
+    fn player_bar(&self, cols: usize) -> String {
+        if self.input.is_some() || self.resolving.is_some() || self.status.as_ref().is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(3)) {
+            return self.status_line(cols);
+        }
+        let Some((v, p)) = &self.playing else { return self.status_line(cols) };
+        let clock = p.clock();
+        let icon = if p.paused() {
+            "❚❚"
+        } else if p.buffering() {
+            "…"
+        } else {
+            "▶"
+        };
+        let time = if p.stream.live {
+            format!("{} live", now_secs(clock))
+        } else {
+            format!("{} / {}", now_secs(clock), now_secs(p.stream.duration))
+        };
+        let right = format!(" {time}  vol {:.0}%  {}p ", self.config.volume * 100.0, p.stream.height);
+        let title_w = (cols / 3).max(10);
+        // one column spare: a character in the last cell can scroll the screen
+        let bar_w = cols.saturating_sub(title_w + right.width() + icon.width() + 4);
+        let progress = if p.stream.duration > 0.0 { (clock / p.stream.duration).clamp(0.0, 1.0) } else { 0.0 };
+        let filled = (progress * bar_w as f64).round() as usize;
+        format!(
+            " {ACCENT}{icon}\x1b[0m {} {ACCENT}{}{DIM}{}\x1b[0m{right}",
+            fit(&v.title, title_w),
+            "━".repeat(filled),
+            "─".repeat(bar_w.saturating_sub(filled)),
+        )
+    }
+}
+
+fn open_in_browser(url: &str) {
+    let _ = std::process::Command::new("xdg-open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+const HELP: &str = "yt — a light terminal YouTube player
+
+usage: yt [options] [search words | video link]
+
+options:
+  --cookies PATH   browser profile folder or cookies.txt to sign in with
+                   (default: the Firefox/Zen/LibreWolf profile signed in to YouTube)
+  --no-login       browse without your account
+  -h, --help       this text
+
+needs yt-dlp and ffmpeg. Settings: ~/.config/ytcli/config";
+
+fn main() {
+    let mut config = Config::load();
+    let mut words = Vec::new();
+    let mut no_login = false;
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "-h" | "--help" => {
+                println!("{HELP}");
+                return;
+            }
+            "--cookies" => config.cookies = args.next().map(PathBuf::from),
+            "--no-login" => no_login = true,
+            _ => words.push(a),
+        }
+    }
+    if !rustix::termios::isatty(io::stdin()) || !rustix::termios::isatty(io::stdout()) {
+        eprintln!("yt: needs a terminal");
+        std::process::exit(2);
+    }
+    let jar = if no_login { None } else { cookies::load(config.cookies.as_deref(), &config::dir()) };
+    if let Err(e) = run(config, jar, words.join(" ")) {
+        eprintln!("yt: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<()> {
+    let saved = term::saved_mode()?;
+    std::panic::set_hook(Box::new(move |info| {
+        term::restore(&saved);
+        eprintln!("{info}");
+    }));
+    let screen = term::Screen::enter()?;
+    let caps = term::probe(Duration::from_millis(400));
+    // YT_GRAPHICS=none|direct|zlib|shm overrides what the terminal reported
+    let transfer = match std::env::var("YT_GRAPHICS").ok().as_deref() {
+        Some("none") => None,
+        Some("direct") => Some(underlay::kitty::Transfer::Direct),
+        Some("zlib") => Some(underlay::kitty::Transfer::Zlib),
+        Some("shm") => Some(underlay::kitty::Transfer::Shared),
+        _ => caps.transfer(),
+    };
+    let (tx, rx) = channel();
+    let cookie_file = jar
+        .as_ref()
+        .map(|_| cookies::private_dir().join(format!("ytcli-{}.cookies", std::process::id())));
+    let size = term::size()?;
+    let mut app = App {
+        config,
+        client: Client::new(jar),
+        tabs: vec![
+            Tab::new(Feed::Home),
+            Tab::new(Feed::Subscriptions),
+            Tab::new(Feed::Search(String::new())),
+            Tab::new(Feed::History),
+            Tab::new(Feed::Later),
+        ],
+        tab: 0,
+        view: View::List,
+        input: None,
+        tx,
+        rx,
+        playing: None,
+        resolving: None,
+        thumbs: HashMap::new(),
+        thumb_asked: None,
+        status: None,
+        cell: caps.cell.or(size.cell).unwrap_or((8, 16)),
+        video_kitty: transfer.map(|t| Kitty::new(t, VIDEO_ID)),
+        thumb_kitty: transfer.map(|t| Kitty::new(t, THUMB_ID)),
+        thumb_shown: false,
+        video_shown: false,
+        last_frame: None,
+        cookie_file,
+        muted_from: None,
+        dirty: true,
+        quit: false,
+    };
+    if let Some(id) = yt::video_id(&start) {
+        let v = Video { id: id.clone(), title: id, ..Video::default() };
+        app.play(v, 0.0);
+        app.load(0, false);
+    } else if !start.trim().is_empty() {
+        app.tab = 2;
+        app.tabs[2] = Tab::new(Feed::Search(start.trim().to_string()));
+        app.load(2, false);
+    } else {
+        app.load(0, false);
+    }
+    if app.client.jar().is_none() && !app.tabs.is_empty() {
+        app.say("not signed in: no Firefox/Zen profile with a YouTube login found");
+    }
+
+    let mut stdout = io::stdout().lock();
+    let mut last_size = size;
+    let mut last_second = u64::MAX;
+    let mut last_view = app.view;
+    while !app.quit {
+        let size = term::size()?;
+        if size != last_size {
+            last_size = size;
+            if let Some(c) = size.cell
+                && caps.cell.is_none()
+            {
+                app.cell = c;
+            }
+            app.dirty = true;
+        }
+        while let Ok(msg) = app.rx.try_recv() {
+            app.handle(msg);
+        }
+        app.fetch_thumb();
+        let mut ended = false;
+        if let Some((_, p)) = &mut app.playing {
+            ended = p.tick();
+        }
+        if ended {
+            app.playing = None;
+            app.last_frame = None;
+            app.view = View::List;
+            app.say("finished");
+        }
+        if app.view != last_view {
+            last_view = app.view;
+            app.dirty = true;
+        }
+        if size.cols < 20 || size.rows < 5 {
+            for k in term::keys(Duration::from_millis(250)) {
+                app.key(k);
+            }
+            continue;
+        }
+        let mut out = Vec::with_capacity(64 * 1024);
+        let mut wait = Duration::from_millis(if app.resolving.is_some() || app.thumb_asked.is_some() { 60 } else { 500 });
+        match app.view {
+            View::List => {
+                let second = app.playing.as_ref().map_or(0, |(_, p)| p.clock() as u64);
+                if second != last_second {
+                    last_second = second;
+                    if !app.dirty {
+                        let cols = usize::from(size.cols);
+                        let _ = write!(out, "\x1b[{};1H\x1b[0m{}", size.rows, app.status_line(cols));
+                    }
+                }
+                if app.status.as_ref().is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(4) && at.elapsed() < Duration::from_secs(5)) {
+                    app.dirty = true;
+                }
+                if app.dirty {
+                    app.dirty = false;
+                    out.extend_from_slice(b"\x1b[?2026h");
+                    app.draw_list(&mut out, size);
+                    out.extend_from_slice(b"\x1b[?2026l");
+                }
+            }
+            View::Player => {
+                let mut new_frame = false;
+                let mut bar = false;
+                if let Some((_, p)) = &mut app.playing {
+                    let (due, n) = p.due_frame();
+                    let next = n.map(|pts| pts - p.clock());
+                    if let Some(f) = due {
+                        let (w, h) = (p.stream.width, p.stream.height);
+                        if let Some(old) = app.last_frame.take() {
+                            p.recycle(old.into_raw());
+                        }
+                        app.last_frame = RgbaImage::from_raw(w, h, f.data);
+                        new_frame = true;
+                    }
+                    let second = p.clock() as u64;
+                    if second != last_second {
+                        last_second = second;
+                        bar = true;
+                    }
+                    wait = match next {
+                        _ if p.paused() => Duration::from_millis(250),
+                        Some(s) => Duration::from_secs_f64(s.clamp(0.001, 0.05)),
+                        None => Duration::from_millis(10),
+                    };
+                }
+                if new_frame || app.dirty || bar {
+                    let full = app.dirty;
+                    app.dirty = false;
+                    out.extend_from_slice(b"\x1b[?2026h");
+                    app.draw_player(&mut out, size, full, new_frame);
+                    out.extend_from_slice(b"\x1b[?2026l");
+                }
+            }
+        }
+        if !out.is_empty() {
+            stdout.write_all(&out)?;
+            stdout.flush()?;
+        }
+        for k in term::keys(wait) {
+            app.key(k);
+        }
+    }
+    let mut out = Vec::new();
+    underlay::kitty::delete_all(&mut out);
+    stdout.write_all(&out)?;
+    stdout.flush()?;
+    drop(stdout);
+    app.playing = None;
+    app.config.volume = app.muted_from.unwrap_or(app.config.volume);
+    app.config.save();
+    if let Some(f) = &app.cookie_file {
+        let _ = std::fs::remove_file(f);
+    }
+    drop(screen);
+    Ok(())
+}
