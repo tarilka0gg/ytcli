@@ -356,47 +356,84 @@ struct VideoFeed {
     done: Arc<AtomicBool>,
     /// A picture has arrived.
     got: Arc<AtomicBool>,
-    /// Decoding on NVDEC.
-    hw: bool,
+    /// Decoding on a GPU.
+    hw: Option<Hw>,
     started: Instant,
 }
 
-/// Set once NVDEC failed to start a picture: software decoding from then on.
+/// Set once a hardware decoder failed to give a picture: skipped from then on.
+static VAAPI_BROKEN: AtomicBool = AtomicBool::new(false);
 static NVDEC_BROKEN: AtomicBool = AtomicBool::new(false);
 
-/// The NVIDIA hardware decoder for a yt-dlp codec name, used only above 1080p
-/// where software decoding cannot keep 60 fps (and below it, waking the
-/// discrete GPU costs more power than decoding on the CPU). YT_HWDEC=0 turns
-/// it off, YT_HWDEC=1 uses it at every size.
-fn nvdec(stream: &Stream) -> Option<&'static str> {
+/// Where pictures are decoded.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hw {
+    /// VA-API on the integrated GPU (render node), scaled there too: only the
+    /// small frame crosses to the CPU, and the discrete GPU stays asleep.
+    Vaapi(&'static str),
+    /// NVIDIA's decoder (`*_cuvid`).
+    Nvdec(&'static str),
+}
+
+/// The integrated GPU's render node: the one an Intel or AMD driver serves.
+fn igpu_node() -> Option<&'static str> {
+    static NODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NODE.get_or_init(|| {
+        (128..136).map(|n| format!("/dev/dri/renderD{n}")).find(|dev| {
+            let name = dev.trim_start_matches("/dev/dri/");
+            std::fs::read_link(format!("/sys/class/drm/{name}/device/driver"))
+                .ok()
+                .and_then(|d| d.file_name().map(|f| f.to_string_lossy().into_owned()))
+                .is_some_and(|d| matches!(d.as_str(), "xe" | "i915" | "amdgpu"))
+        })
+    })
+    .as_deref()
+}
+
+/// The hardware decoder for this stream, if any. Used only above 1080p, where
+/// software decoding cannot keep 60 fps next to the drawing; below it the CPU
+/// is cheap enough. The iGPU comes first: it needs no discrete GPU (which may
+/// be off, asleep or full). YT_HWDEC: 0 off, 1 at every size, vaapi or nvdec
+/// to use only that one (at every size).
+fn hw_decoder(stream: &Stream) -> Option<Hw> {
     let force = std::env::var("YT_HWDEC").ok();
-    if force.as_deref() == Some("0") || NVDEC_BROKEN.load(Ordering::Relaxed) {
-        return None;
-    }
-    if force.as_deref() != Some("1") && stream.height <= 1088 {
-        return None;
-    }
-    if !Path::new("/dev/nvidia0").exists() {
+    let force = force.as_deref();
+    if force == Some("0") || force.is_none() && stream.height <= 1088 {
         return None;
     }
     let c = stream.vcodec.as_str();
-    Some(match () {
-        _ if c.starts_with("av01") => "av1_cuvid",
-        _ if c.starts_with("vp09") || c.starts_with("vp9") => "vp9_cuvid",
-        _ if c.starts_with("avc1") || c.starts_with("h264") => "h264_cuvid",
-        _ if c.starts_with("hev1") || c.starts_with("hvc1") => "hevc_cuvid",
+    let codec = match () {
+        _ if c.starts_with("av01") => "av1",
+        _ if c.starts_with("vp09") || c.starts_with("vp9") => "vp9",
+        _ if c.starts_with("avc1") || c.starts_with("h264") => "h264",
+        _ if c.starts_with("hev1") || c.starts_with("hvc1") => "hevc",
         _ => return None,
-    })
+    };
+    if force != Some("nvdec") && !VAAPI_BROKEN.load(Ordering::Relaxed)
+        && let Some(node) = igpu_node()
+    {
+        return Some(Hw::Vaapi(node));
+    }
+    if force != Some("vaapi") && !NVDEC_BROKEN.load(Ordering::Relaxed) && Path::new("/dev/nvidia0").exists() {
+        return Some(Hw::Nvdec(match codec {
+            "av1" => "av1_cuvid",
+            "vp9" => "vp9_cuvid",
+            "h264" => "h264_cuvid",
+            _ => "hevc_cuvid",
+        }));
+    }
+    None
 }
 
 fn video_decoder(stream: &Stream, at: f64, size: (u32, u32)) -> Option<VideoFeed> {
     let url = stream.video.as_deref()?;
     let (w, h) = size;
     let big = u64::from(stream.width) * u64::from(stream.height) > 1920 * 1088;
-    let hw = nvdec(stream);
+    let hw = hw_decoder(stream);
     let mut cmd = Command::new("ffmpeg");
     match hw {
-        Some(decoder) => cmd.args(["-c:v", decoder]),
+        Some(Hw::Vaapi(node)) => cmd.args(["-hwaccel", "vaapi", "-hwaccel_device", node, "-hwaccel_output_format", "vaapi"]),
+        Some(Hw::Nvdec(decoder)) => cmd.args(["-c:v", decoder]),
         // a few decoder threads are plenty to 1080p, and each keeps frames in memory
         None => cmd.args(["-threads", if big { "0" } else { "3" }]),
     };
@@ -408,8 +445,14 @@ fn video_decoder(stream: &Stream, at: f64, size: (u32, u32)) -> Option<VideoFeed
     // A full-screen sample grid is ~1 MP of RGBA: one scaler thread makes it
     // only just in real time at 60 fps next to the drawing threads.
     let out_px = u64::from(w) * u64::from(h);
-    let scalers = if big { "8" } else if out_px > 400_000 { "4" } else { "1" };
-    cmd.args(["-an", "-sn", "-threads", "1", "-filter_threads", scalers, "-r", &fps, "-fps_mode", "cfr", "-vf", &format!("scale={w}:{h}"), "-pix_fmt", "rgba", "-avioflags", "direct", "-f", "rawvideo", "-"]);
+    let scalers = if big && !matches!(hw, Some(Hw::Vaapi(_))) { "8" } else if out_px > 400_000 { "4" } else { "1" };
+    let filter = match hw {
+        // NV12 on the GPU needs even sizes: scale there to the even size above,
+        // download, cut the odd column/row off on the CPU
+        Some(Hw::Vaapi(_)) => format!("scale_vaapi=w={}:h={}:format=nv12,hwdownload,format=nv12,crop={w}:{h}:0:0", w + w % 2, h + h % 2),
+        _ => format!("scale={w}:{h}"),
+    };
+    cmd.args(["-an", "-sn", "-threads", "1", "-filter_threads", scalers, "-r", &fps, "-fps_mode", "cfr", "-vf", &filter, "-pix_fmt", "rgba", "-avioflags", "direct", "-f", "rawvideo", "-"]);
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let mut out = child.stdout.take()?;
     // a 64 KiB pipe means ~60 reads (and wakeups) per frame; 1 MiB is the usual max
@@ -438,7 +481,7 @@ fn video_decoder(stream: &Stream, at: f64, size: (u32, u32)) -> Option<VideoFeed
         }
         done_writer.store(true, Ordering::Release);
     });
-    Some(VideoFeed { child, frames, pool, pending: VecDeque::new(), done, got, hw: hw.is_some(), started: Instant::now() })
+    Some(VideoFeed { child, frames, pool, pending: VecDeque::new(), done, got, hw, started: Instant::now() })
 }
 
 impl Drop for VideoFeed {
@@ -666,12 +709,17 @@ impl Playback {
             }
             return false;
         }
-        // NVDEC refused this stream (unsupported, or no GPU memory left): software
+        // a GPU decoder refused this stream (unsupported, no memory left, no
+        // driver): the next one, or software
         if let Some(v) = &self.video
-            && v.hw
-            && (v.done.load(Ordering::Acquire) || !v.got.load(Ordering::Acquire) && v.started.elapsed() > Duration::from_secs(6))
+            && let Some(hw) = v.hw
+            && !v.got.load(Ordering::Acquire)
+            && (v.done.load(Ordering::Acquire) || v.started.elapsed() > Duration::from_secs(6))
         {
-            NVDEC_BROKEN.store(true, Ordering::Relaxed);
+            match hw {
+                Hw::Vaapi(_) => VAAPI_BROKEN.store(true, Ordering::Relaxed),
+                Hw::Nvdec(_) => NVDEC_BROKEN.store(true, Ordering::Relaxed),
+            }
             self.video = video_decoder(&self.stream, clock, self.size);
             return false;
         }
