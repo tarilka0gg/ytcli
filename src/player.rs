@@ -635,6 +635,11 @@ impl Playback {
         self.shared.clock()
     }
 
+    /// Sound has come from this stream: its URLs work.
+    pub fn heard(&self) -> bool {
+        self.shared.heard_any.load(Ordering::Relaxed)
+    }
+
     pub fn paused(&self) -> bool {
         self.shared.paused.load(Ordering::Acquire)
     }

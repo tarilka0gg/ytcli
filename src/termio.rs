@@ -237,22 +237,24 @@ impl Input {
         if wait_input(Duration::ZERO) {
             read_some(&mut self.carry);
         }
-        let (keys, used) = decode(&self.carry);
+        let (mut events, used) = decode(&self.carry);
         self.carry.drain(..used);
-        if !self.carry.is_empty() && keys.is_empty() {
-            // an unfinished reply: wait for the rest briefly, then drop it
-            if wait_input(Duration::from_millis(50)) {
+        if !self.carry.is_empty() {
+            // an unfinished sequence (a key, a mouse report or a terminal
+            // reply cut between two reads): the rest comes within
+            // milliseconds. A lone ESC that stays alone is the Esc key.
+            if wait_input(Duration::from_millis(30)) {
                 read_some(&mut self.carry);
                 let (more, used) = decode(&self.carry);
                 self.carry.drain(..used);
-                if !self.carry.is_empty() {
-                    self.carry.clear();
-                }
-                return more;
+                events.extend(more);
+            }
+            if self.carry == [0x1b] {
+                events.push(Event::Key(Key::Esc));
             }
             self.carry.clear();
         }
-        keys
+        events
     }
 }
 
@@ -290,14 +292,17 @@ fn decode(bytes: &[u8]) -> (Vec<Event>, usize) {
             [0x1b, b'[', b'D', ..] => (Some(Event::Key(Key::Left)), 3),
             [0x1b, b'[', b'Z', ..] => (Some(Event::Key(Key::BackTab)), 3),
             [0x1b, b'[', ..] | [0x1b, b'O', ..] => {
-                // other CSI/SS3 (also DA1 and size replies): skip to the final byte
-                let end = rest[2..]
-                    .iter()
-                    .position(|b| (0x40..=0x7e).contains(b))
-                    .map_or(rest.len(), |e| e + 3);
-                (None, end)
+                // other CSI/SS3 (also DA1 and size replies): skip to the
+                // final byte; without one yet, wait for the rest
+                match rest[2..].iter().position(|b| (0x40..=0x7e).contains(b)) {
+                    Some(e) => (None, e + 3),
+                    None if rest.len() < 64 => return (keys, i),
+                    None => (None, rest.len()),
+                }
             }
-            [0x1b] => (Some(Event::Key(Key::Esc)), 1),
+            // ESC at the end: the start of a sequence whose rest is coming,
+            // or the Esc key (Input::events tells them apart)
+            [0x1b] => return (keys, i),
             [0x1b, ..] => (Some(Event::Key(Key::Esc)), 1),
             [b, ..] => match b {
                 3 => (Some(Event::Key(Key::CtrlC)), 1),
@@ -338,7 +343,11 @@ mod tests {
         let (keys, used) = decode(b"j\x1b_Gi=31;O");
         assert_eq!(keys, vec![Event::Key(Key::Char('j'))]);
         assert_eq!(used, 1);
-        assert_eq!(decode(b"\x1b").0, vec![Event::Key(Key::Esc)]);
+        // ESC and a cut sequence at the end wait for the next read
+        assert_eq!(decode(b"\x1b"), (vec![], 0));
+        assert_eq!(decode(b"k\x1b["), (vec![Event::Key(Key::Char('k'))], 1));
+        assert_eq!(decode(b"\x1b[1;5"), (vec![], 0));
+        assert_eq!(decode(b"\x1bq").0, vec![Event::Key(Key::Esc), Event::Key(Key::Char('q'))]);
     }
 
     #[test]

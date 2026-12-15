@@ -1480,25 +1480,34 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
             app.handle(msg);
         }
         let tick = app.playing.as_mut().map_or(player::Tick::Playing, |(_, p)| p.tick());
+        // refusals count only in a row: sound from the new URLs clears them
+        if app.refetched.1 > 0
+            && let Some((v, p)) = &app.playing
+            && v.id == app.refetched.0
+            && p.heard()
+        {
+            app.refetched.1 = 0;
+        }
         if tick == player::Tick::Refused
             && let Some((video, p)) = app.playing.take()
         {
             // URLs expire (hours of pause) or come back 403 now and then:
-            // fresh ones at the same spot, twice at most per video; the
-            // player API first, then the whole yt-dlp
+            // fresh ones at the same spot, four times in a row at most; the
+            // player API twice (each with a new visitor id), then the whole
+            // yt-dlp
             let tries = if app.refetched.0 == video.id { app.refetched.1 + 1 } else { 1 };
             app.streams.retain(|(id, _, _)| *id != video.id);
             app.refetched = (video.id.clone(), tries);
             streams::forget_visitor();
             app.last_frame = None;
-            if tries <= 2 {
+            if tries <= 4 {
                 let at = p.clock();
                 drop(p);
-                app.say("stream refused, asking again…");
-                app.play_with(video, at, tries >= 2);
+                app.say(format!("YouTube refused the stream, getting a new one ({tries}/4)…"));
+                app.play_with(video, at, tries >= 3);
             } else {
                 app.view = View::List;
-                app.say("YouTube refuses this stream");
+                app.say("YouTube refused this stream 4 times in a row");
             }
         }
         if tick == player::Tick::Ended {
