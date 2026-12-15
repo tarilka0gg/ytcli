@@ -415,11 +415,8 @@ impl App {
                     }
                     Err(e) => t.error = Some(e),
                 }
-                // channel lists show no pictures
-                if tab < TAB_NAMES.len() {
-                    let ids: Vec<String> = self.tabs[tab].videos.iter().map(|v| v.id.clone()).collect();
-                    self.thumbs.want(ids.iter().map(String::as_str), false);
-                }
+                let ids: Vec<String> = self.tabs[tab].videos.iter().map(|v| v.id.clone()).collect();
+                self.thumbs.want(ids.iter().map(String::as_str), false);
             }
             Msg::Channels(result) => {
                 self.channels_loading = false;
@@ -686,14 +683,17 @@ impl App {
                     }
                     _ => {}
                 }
-            } else if matches!(key, Key::Left | Key::Char('h') | Key::Esc) {
-                self.chan_videos = false;
-                return;
+            } else {
+                let first_col = self.shown_channel_tab().is_none_or(|at| self.tabs[at].selected.is_multiple_of(self.grid_cols.max(1)));
+                if key == Key::Esc || matches!(key, Key::Left | Key::Char('h')) && first_col {
+                    self.chan_videos = false;
+                    return;
+                }
             }
         }
         let at = self.active_tab();
         let in_channel = at != self.tab;
-        let (grid, step) = if self.config.grid && !in_channel { (true, self.grid_cols.max(1)) } else { (false, 1) };
+        let (grid, step) = if self.config.grid || in_channel { (true, self.grid_cols.max(1)) } else { (false, 1) };
         let rows_per_page = if grid { step * 2 } else { 8 };
         let t = &mut self.tabs[at];
         let len = t.videos.len();
@@ -719,7 +719,7 @@ impl App {
                 self.tabs[at].loading = false;
                 self.load(at, false);
             }
-            Key::Enter | Key::Right | Key::Char('l') if !in_channel || key != Key::Right => {
+            Key::Enter | Key::Right | Key::Char('l') => {
                 if let Some(v) = t.videos.get(t.selected).cloned() {
                     if self.playing.as_ref().is_some_and(|(p, _)| p.id == v.id) {
                         self.show_player();
@@ -1046,7 +1046,6 @@ impl App {
         let _ = write!(out, "\x1b[1;{}H{DIM}{account}\x1b[0m", cols.saturating_sub(account.width()));
         self.visible.clear();
         if self.tab == 1 && self.config.by_channel {
-            self.clear_grid(out);
             if self.thumb_shown
                 && let Some(k) = &self.thumb_kitty
             {
@@ -1055,7 +1054,8 @@ impl App {
             }
             self.draw_channels(out, size);
         } else if self.config.grid {
-            self.draw_grid(out, size);
+            let (tab, cols) = (self.tab, usize::from(size.cols));
+            self.draw_grid(out, size, tab, 0, cols, true);
         } else {
             self.clear_grid(out);
             self.draw_rows(out, size);
@@ -1063,16 +1063,17 @@ impl App {
         self.draw_overlays(out, size);
     }
 
-    /// Subscriptions by channel: the channels on the left half, the chosen
-    /// one's videos on the right.
+    /// Subscriptions by channel: the channel names on the left (a quarter of
+    /// the width at most), the chosen one's videos as tiles on the right.
     fn draw_channels(&mut self, out: &mut Vec<u8>, size: term::Size) {
         let (cols, rows) = (usize::from(size.cols), usize::from(size.rows));
-        let left_w = (cols / 2).max(16).min(cols.saturating_sub(10));
+        let longest = self.channels.iter().map(|c| c.name.width()).max().unwrap_or(16);
+        let left_w = (longest + 3).clamp(12, (cols / 4).max(12)).min(cols.saturating_sub(20));
         let right = left_w + 2;
-        let right_w = cols.saturating_sub(right + 1);
+        let right_w = cols.saturating_sub(right);
         self.chan_split = left_w as u16;
         let body = rows.saturating_sub(3);
-        // channels: one line each
+        // channels: one name a line
         if self.chan_sel < self.chan_scroll {
             self.chan_scroll = self.chan_sel;
         }
@@ -1095,62 +1096,25 @@ impl App {
             let selected = i == self.chan_sel;
             let bg = if selected { SELECT_BG } else { "" };
             let mark = if selected && focus_left { format!("{ACCENT}▌ ") } else if selected { format!("{DIM}▌ ") } else { "  ".into() };
-            let name_w = c.name.width().min(left_w.saturating_sub(3));
-            let info_w = left_w.saturating_sub(3 + name_w + 2);
             let name_style = if selected { format!("\x1b[1m{ACCENT}") } else { "\x1b[1m".to_string() };
-            let _ = write!(
-                out,
-                "\x1b[{row};1H{bg}{mark}\x1b[0m{bg}{name_style}{}\x1b[0m{bg}  {DIM}{}\x1b[0m",
-                fit(&c.name, name_w),
-                fit(&c.info, info_w)
-            );
+            let _ = write!(out, "\x1b[{row};1H{bg}{mark}\x1b[0m{bg}{name_style}{}\x1b[0m", fit(&c.name, left_w.saturating_sub(3)));
             self.hits.push(((row - 1) as u16, row as u16, 0, left_w as u16, Hit::Channel(i)));
         }
         for row in 3..rows.saturating_sub(1) {
             let _ = write!(out, "\x1b[{row};{}H{DIM}│\x1b[0m", left_w + 1);
         }
-        // the chosen channel's videos: two lines each and a gap
-        let Some(at) = self.shown_channel_tab() else {
-            if !self.channels.is_empty() {
-                let _ = write!(out, "\x1b[3;{right}H{DIM}{}\x1b[0m", fit("loading…", right_w));
+        // the chosen channel's videos, with their pictures
+        match self.shown_channel_tab() {
+            Some(at) => {
+                let focused = self.chan_videos;
+                self.draw_grid(out, size, at, right, right_w, focused);
             }
-            return;
-        };
-        let playing_id = self.playing.as_ref().map(|(v, _)| v.id.clone());
-        let focus_right = self.chan_videos;
-        let per_page = (body / 3).max(1);
-        let t = &mut self.tabs[at];
-        if t.selected < t.scroll {
-            t.scroll = t.selected;
-        }
-        if t.selected >= t.scroll + per_page {
-            t.scroll = t.selected + 1 - per_page;
-        }
-        if t.videos.is_empty() {
-            let m = if t.loading || !t.loaded { "loading…".to_string() } else { t.error.clone().unwrap_or_else(|| "No videos".into()) };
-            for (i, line) in wrap(&m, right_w, 4).iter().enumerate() {
-                let _ = write!(out, "\x1b[{};{right}H{DIM}{line}\x1b[0m", 3 + i);
+            None => {
+                self.clear_grid(out);
+                if !self.channels.is_empty() {
+                    let _ = write!(out, "\x1b[3;{}H{DIM}loading…\x1b[0m", right + 3);
+                }
             }
-        }
-        for (i, v) in t.videos.iter().enumerate().skip(t.scroll).take(per_page) {
-            let row = 3 + (i - t.scroll) * 3;
-            let selected = i == t.selected;
-            let bg = if selected && focus_right { SELECT_BG } else { "" };
-            let mark = if playing_id.as_deref() == Some(&v.id) {
-                format!("{ACCENT}▶ ")
-            } else if selected && focus_right {
-                format!("{ACCENT}▌ ")
-            } else {
-                "  ".into()
-            };
-            let dur = if v.duration.is_empty() { String::new() } else { format!(" {}", v.duration) };
-            let tw = right_w.saturating_sub(3 + dur.width());
-            let _ = write!(out, "\x1b[{row};{right}H{bg}{mark}\x1b[0m{bg}\x1b[1m{}\x1b[0m{bg}{DIM}{dur} \x1b[0m", fit(&v.title, tw));
-            let _ = write!(out, "\x1b[{};{right}H{bg}  {DIM}{}\x1b[0m", row + 1, fit(&v.info, right_w.saturating_sub(2)));
-            self.hits.push(((row - 1) as u16, (row + 1) as u16, (right - 1) as u16, cols as u16, Hit::Video(i)));
-        }
-        if t.loading && !t.videos.is_empty() {
-            let _ = write!(out, "\x1b[{};{right}H{DIM}loading more…\x1b[0m", rows - 1);
         }
     }
 
@@ -1162,8 +1126,10 @@ impl App {
         }
     }
 
-    fn draw_grid(&mut self, out: &mut Vec<u8>, size: term::Size) {
-        let (cols, rows) = (usize::from(size.cols), usize::from(size.rows));
+    /// The videos of tab `at` as tiles with pictures, in the columns
+    /// `x0..x0 + width`; `focused`: its selection is shown.
+    fn draw_grid(&mut self, out: &mut Vec<u8>, size: term::Size, at: usize, x0: usize, width: usize, focused: bool) {
+        let (cols, rows) = (width, usize::from(size.rows));
         if self.thumb_shown
             && let Some(k) = &self.thumb_kitty
         {
@@ -1180,7 +1146,7 @@ impl App {
         self.grid_cols = ncols;
         let style = if self.transfer.is_some() { self.config.style } else { self.config.style.fallback() };
         let playing_id = self.playing.as_ref().map(|(v, _)| v.id.clone());
-        let t = &mut self.tabs[self.tab];
+        let t = &mut self.tabs[at];
         let sel_row = t.selected / ncols;
         if sel_row < t.scroll {
             t.scroll = sel_row;
@@ -1199,7 +1165,7 @@ impl App {
                 String::new()
             };
             for (i, line) in wrap(&msg, cols.saturating_sub(4), 4).iter().enumerate() {
-                let _ = write!(out, "\x1b[{};3H{DIM}{line}\x1b[0m", 3 + i);
+                let _ = write!(out, "\x1b[{};{}H{DIM}{line}\x1b[0m", 3 + i, x0 + 3);
             }
         }
         let first = t.scroll * ncols;
@@ -1210,7 +1176,7 @@ impl App {
         self.thumbs.want(ahead.iter().map(String::as_str), true);
         let mut used = Vec::new();
         for (i, v) in shown.iter().enumerate() {
-            let (x, y) = ((i % ncols) * (tile_w + gap), 2 + (i / ncols) * tile_h);
+            let (x, y) = (x0 + (i % ncols) * (tile_w + gap), 2 + (i / ncols) * tile_h);
             self.visible.insert(v.id.clone());
             self.hits.push((y as u16, (y + tile_h) as u16, x as u16, (x + tile_w) as u16, Hit::Video(first + i)));
             match self.thumbs.render(&v.id, style, tile_w as u16, thumb_h as u16, self.cell, self.config.scale) {
@@ -1231,7 +1197,7 @@ impl App {
                     let _ = write!(out, "\x1b[{};{}H{DIM}·\x1b[0m", y + thumb_h / 2 + 1, x + tile_w / 2 + 1);
                 }
             }
-            let is_sel = first + i == selected;
+            let is_sel = first + i == selected && focused;
             let bg = if is_sel { SELECT_BG } else { "" };
             let mark = if playing_id.as_deref() == Some(&v.id) {
                 format!("{ACCENT}▶")
@@ -1260,7 +1226,7 @@ impl App {
         }
         self.grid_shown = used;
         if loading_more {
-            let _ = write!(out, "\x1b[{};3H{DIM}loading more…\x1b[0m", rows - 1);
+            let _ = write!(out, "\x1b[{};{}H{DIM}loading more…\x1b[0m", rows - 1, x0 + 3);
         }
     }
 

@@ -35,8 +35,8 @@ Needs `ffmpeg`, and `yt-dlp` for what YouTube's player API does not give `yt` di
 | `space` | pause / resume what's playing |
 | `w` | back to the video |
 | `x` | stop |
-| `c` | Subscriptions: by channel (channels left, the chosen one's videos right) / all videos |
-| `←`/`→` | Subscriptions by channel: channels pane / videos pane |
+| `c` | Subscriptions: by channel (channel names left, the chosen one's videos as tiles right) / all videos |
+| `←`/`→` | Subscriptions by channel: into the tiles; `←` at the first column back to the channels |
 | `/` then `↑`/`↓` | pick a recent search (`tab` puts it in the line to edit) |
 | `a` | pick the Google account (when the browser login holds several) |
 | `r` | reload the tab |
