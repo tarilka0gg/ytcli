@@ -622,17 +622,15 @@ impl App {
             let h = ((w as f32 * cw * 9.0 / 16.0) / ch).round().max(3.0) as usize;
             let h = h.min(rows.saturating_sub(12));
             if let Some(Some(img)) = self.thumbs.get(&v.id) {
-                match &mut self.thumb_kitty {
-                    Some(k) => {
-                        let _ = k.place(out, img, col as u16 - 1, 2, w as u16, h as u16, false);
-                        placed = true;
-                    }
-                    None => {
-                        let opts = Options::new(w as u16, h as u16, self.cell);
-                        let frame = underlay::render(img, Style::Half, &opts);
-                        frame.write_text(out, col as u16 - 1, 2);
-                    }
+                // same underlay style as the video (the plain picture only for `image`)
+                let style = if self.thumb_kitty.is_some() { self.config.style } else { self.config.style.fallback() };
+                let opts = Options::new(w as u16, h as u16, self.cell);
+                let frame = underlay::render(img, style, &opts);
+                if let (Some(layer), Some(k)) = (&frame.layer, &mut self.thumb_kitty) {
+                    let _ = k.place(out, layer, col as u16 - 1, 2, frame.cols, frame.layer_rows, true);
+                    placed = true;
                 }
+                frame.write_text(out, col as u16 - 1, 2);
             }
             let mut row = 3 + h + 1;
             for line in wrap(&v.title, w, 3) {
