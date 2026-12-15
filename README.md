@@ -35,6 +35,9 @@ Needs `ffmpeg`, and `yt-dlp` for what YouTube's player API does not give `yt` di
 | `space` | pause / resume what's playing |
 | `w` | back to the video |
 | `x` | stop |
+| `c` | Subscriptions: by channel (channels left, the chosen one's videos right) / all videos |
+| `←`/`→` | Subscriptions by channel: channels pane / videos pane |
+| `/` then `↑`/`↓` | pick a recent search (`tab` puts it in the line to edit) |
 | `a` | pick the Google account (when the browser login holds several) |
 | `r` | reload the tab |
 | `o` | open in the browser |
@@ -59,6 +62,8 @@ Needs `ffmpeg`, and `yt-dlp` for what YouTube's player API does not give `yt` di
 |---|---|
 | click a tab | switch to it |
 | click a video | select it; click it again to play |
+| click a channel | show its videos |
+| click a recent search | search it again |
 | wheel in the list | move |
 | click the timeline | jump there |
 | click the picture | pause / resume |
