@@ -56,6 +56,9 @@ pub struct Config {
     pub grid: bool,
     /// Browser profile folder or cookies.txt to sign in with (default: found automatically).
     pub cookies: Option<PathBuf>,
+    /// Subscriptions as channels (left) and the chosen one's videos (right),
+    /// else all their videos in one feed.
+    pub by_channel: bool,
 }
 
 impl Default for Config {
@@ -69,6 +72,7 @@ impl Default for Config {
             account: 0,
             grid: true,
             cookies: None,
+            by_channel: true,
         }
     }
 }
@@ -106,6 +110,7 @@ impl Config {
                 "account" => c.account = v.parse().unwrap_or(0),
                 "scale" => c.scale = v.parse::<f32>().map_or(c.scale, |x| x.clamp(1.0, 4.0)),
                 "cookies" if !v.is_empty() => c.cookies = Some(PathBuf::from(v)),
+                "subscriptions" => c.by_channel = v != "feed",
                 _ => {}
             }
         }
@@ -116,7 +121,7 @@ impl Config {
         let dir = dir();
         let _ = std::fs::create_dir_all(&dir);
         let text = format!(
-            "# ytcli settings\nvolume = {:.2}\nstyle = {}\n# when a video finishes: next, repeat or stop\nat_end = {}\nquality = {}\n# mini ASCII this many times finer than the terminal grid\nscale = {}\n# Google account of the browser login (a in the list picks one)\naccount = {}\n# grid or list\nview = {}\n# browser profile folder or cookies.txt (empty: found automatically)\ncookies = {}\n",
+            "# ytcli settings\nvolume = {:.2}\nstyle = {}\n# when a video finishes: next, repeat or stop\nat_end = {}\nquality = {}\n# mini ASCII this many times finer than the terminal grid\nscale = {}\n# Google account of the browser login (a in the list picks one)\naccount = {}\n# grid or list\nview = {}\n# browser profile folder or cookies.txt (empty: found automatically)\ncookies = {}\n# subscriptions tab: channels or feed (c switches)\nsubscriptions = {}\n",
             self.volume,
             self.style.name(),
             self.at_end.name(),
@@ -124,10 +129,35 @@ impl Config {
             self.scale,
             self.account,
             if self.grid { "grid" } else { "list" },
-            self.cookies.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
+            self.cookies.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            if self.by_channel { "channels" } else { "feed" },
         );
         let _ = std::fs::write(dir.join("config"), text);
     }
+}
+
+/// Searches kept, newest first.
+const SEARCHES_KEPT: usize = 100;
+
+/// Past searches, newest first (`~/.config/ytcli/searches`, one a line).
+pub fn searches() -> Vec<String> {
+    std::fs::read_to_string(dir().join("searches"))
+        .map(|t| t.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
+        .unwrap_or_default()
+}
+
+/// `query` as the newest search of `list`, saved.
+pub fn remember_search(list: &mut Vec<String>, query: &str) {
+    let query = query.trim().replace('\n', " ");
+    if query.is_empty() {
+        return;
+    }
+    list.retain(|q| *q != query);
+    list.insert(0, query);
+    list.truncate(SEARCHES_KEPT);
+    let dir = dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join("searches"), list.join("\n") + "\n");
 }
 
 #[cfg(test)]

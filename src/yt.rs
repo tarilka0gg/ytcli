@@ -17,6 +17,8 @@ pub enum Feed {
     Search(String),
     History,
     Later,
+    /// A channel's Videos tab: its id and name.
+    Channel(String, String),
 }
 
 impl Feed {
@@ -158,9 +160,35 @@ impl Client {
             (None, Feed::Subscriptions) => json!({ "browseId": "FEsubscriptions" }),
             (None, Feed::History) => json!({ "browseId": "FEhistory" }),
             (None, Feed::Later) => json!({ "browseId": "VLWL" }),
+            (None, Feed::Channel(id, _)) => json!({ "browseId": id, "params": CHANNEL_VIDEOS }),
         };
         let value = self.post(feed.endpoint(), body)?;
-        Ok(parse_page(&value))
+        let mut page = parse_page(&value);
+        if let Feed::Channel(_, name) = feed {
+            for v in page.videos.iter_mut().filter(|v| v.channel.is_empty()) {
+                v.channel = name.clone();
+            }
+        }
+        Ok(page)
+    }
+
+    /// The channels the account subscribes to, as YouTube orders them.
+    pub fn channels(&self) -> Result<Vec<Channel>, String> {
+        let mut list = Vec::new();
+        let mut body = json!({ "browseId": "FEchannels" });
+        // a page holds a few dozen; a hundred pages is far past any account
+        for _ in 0..100 {
+            let value = self.post("browse", body)?;
+            let mut next = None;
+            collect_channels(&value, &mut list, &mut next);
+            match next {
+                Some(token) => body = json!({ "continuation": token }),
+                None => break,
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        list.retain(|c: &Channel| seen.insert(c.id.clone()));
+        Ok(list)
     }
 
     /// Picture bytes (thumbnails).
@@ -178,6 +206,46 @@ impl Client {
             .read_to_end(&mut bytes)
             .map_err(|e| format!("thumbnail: {e}"))?;
         Ok(bytes)
+    }
+}
+
+/// The Videos tab of a channel page (browse `params`).
+const CHANNEL_VIDEOS: &str = "EgZ2aWRlb3PyBgQKAjoA";
+
+/// A subscribed channel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Channel {
+    pub id: String,
+    pub name: String,
+    /// "@handle · 1.2M subscribers", as far as YouTube says.
+    pub info: String,
+}
+
+/// The channelRenderer items of a channels page, and its continuation.
+fn collect_channels(v: &Value, out: &mut Vec<Channel>, next: &mut Option<String>) {
+    match v {
+        Value::Object(map) => {
+            if let Some(r) = map.get("channelRenderer") {
+                if let Some(id) = r["channelId"].as_str() {
+                    let info = [text(&r["subscriberCountText"]), text(&r["videoCountText"])]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    out.push(Channel { id: id.to_string(), name: text(&r["title"]), info });
+                }
+                return;
+            }
+            if let Some(c) = map.get("continuationItemRenderer") {
+                if let Some(t) = c["continuationEndpoint"]["continuationCommand"]["token"].as_str() {
+                    *next = Some(t.to_string());
+                }
+                return;
+            }
+            map.values().for_each(|c| collect_channels(c, out, next));
+        }
+        Value::Array(items) => items.iter().for_each(|c| collect_channels(c, out, next)),
+        _ => {}
     }
 }
 
@@ -304,13 +372,12 @@ fn lockup(l: &Value) -> Option<Video> {
             .filter(|s| !s.is_empty())
             .collect()
     };
-    let channel = rows
-        .first()
-        .and_then(|r| parts(r).into_iter().next())
-        .unwrap_or_default();
+    // one row (views, age) on a channel's own page; else the channel first
+    let named = rows.len() > 1;
+    let channel = if named { rows.first().and_then(|r| parts(r).into_iter().next()).unwrap_or_default() } else { String::new() };
     let info = rows
         .iter()
-        .skip(1)
+        .skip(usize::from(named))
         .flat_map(parts)
         .collect::<Vec<_>>()
         .join(" · ");

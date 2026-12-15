@@ -20,11 +20,13 @@ use underlay::kitty::Kitty;
 use underlay::term::{self, Key};
 use underlay::{Options, Style};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
-use yt::{Account, Client, Feed, Page, Video};
+use yt::{Account, Channel, Client, Feed, Page, Video};
 
 const TAB_NAMES: [&str; 5] = ["Home", "Subscriptions", "Search", "History", "Watch later"];
 const VIDEO_ID: u32 = 1;
 const THUMB_ID: u32 = 2;
+/// How long the channel selection rests before its videos load.
+const CHANNEL_REST: Duration = Duration::from_millis(300);
 
 const DIM: &str = "\x1b[38;2;140;140;150m";
 const ACCENT: &str = "\x1b[38;2;255;80;80m";
@@ -38,6 +40,7 @@ enum Msg {
         page: Result<Page, String>,
     },
     Accounts(Vec<Account>),
+    Channels(Result<Vec<Channel>, String>),
     Resolved {
         video: Video,
         at: f64,
@@ -81,8 +84,12 @@ enum View {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hit {
     Tab(usize),
-    /// A video of the current tab, by index.
+    /// A video of the list shown, by index.
     Video(usize),
+    /// A subscribed channel, by index.
+    Channel(usize),
+    /// A past search under the search line, by index.
+    Search(usize),
     /// The picture of the playing video.
     Picture,
 }
@@ -104,6 +111,24 @@ struct App {
     thumbs: thumbs::Thumbs,
     /// Where clicks land, as drawn last.
     hits: Vec<Area>,
+    /// Subscribed channels (the Subscriptions tab by channel).
+    channels: Vec<Channel>,
+    channels_loading: bool,
+    channels_loaded: bool,
+    channels_error: Option<String>,
+    chan_sel: usize,
+    chan_scroll: usize,
+    /// Keys move in the videos pane (else the channels pane).
+    chan_videos: bool,
+    /// Each channel's videos, as a tab after the five shown: its index.
+    chan_tabs: HashMap<String, usize>,
+    /// When the channel selection last moved: its videos load once it rests.
+    chan_moved: Option<Instant>,
+    /// The column where the videos pane starts.
+    chan_split: u16,
+    /// Past searches, newest first, and the one picked under the search line.
+    searches: Vec<String>,
+    search_pick: Option<usize>,
     /// The player bar's timeline: row, first column, width (0 when none).
     timeline: std::cell::Cell<(u16, u16, u16)>,
     /// The end mode before `l` turned looping on, to go back to.
@@ -236,6 +261,85 @@ impl App {
         self.dirty = true;
     }
 
+    /// The Subscriptions tab shown as channels and their videos.
+    fn channel_view(&self) -> bool {
+        self.view == View::List && self.tab == 1 && self.config.by_channel
+    }
+
+    fn load_channels(&mut self) {
+        if self.channels_loading || self.channels_loaded {
+            return;
+        }
+        if self.client.jar().is_none() {
+            self.channels_error = Some("Not signed in. Sign in to YouTube in Firefox or Zen, or put a cookies.txt in ~/.config/ytcli/".into());
+            self.channels_loaded = true;
+            return;
+        }
+        self.channels_loading = true;
+        let (client, tx) = (self.client.clone(), self.tx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Channels(client.channels()));
+            termio::wake();
+        });
+        self.dirty = true;
+    }
+
+    /// The tab holding the selected channel's videos, made and loaded on
+    /// first use.
+    fn channel_tab(&mut self) -> Option<usize> {
+        let c = self.channels.get(self.chan_sel)?.clone();
+        if let Some(&i) = self.chan_tabs.get(&c.id) {
+            return Some(i);
+        }
+        let i = self.tabs.len();
+        self.tabs.push(Tab::new(Feed::Channel(c.id.clone(), c.name)));
+        self.chan_tabs.insert(c.id, i);
+        self.load(i, false);
+        Some(i)
+    }
+
+    /// The selected channel's tab when it exists already.
+    fn shown_channel_tab(&self) -> Option<usize> {
+        self.channels.get(self.chan_sel).and_then(|c| self.chan_tabs.get(&c.id).copied())
+    }
+
+    /// The list keys and clicks act on: the channel's videos in the videos
+    /// pane, else the tab shown.
+    fn active_tab(&self) -> usize {
+        if self.channel_view() && self.chan_videos {
+            self.shown_channel_tab().unwrap_or(self.tab)
+        } else {
+            self.tab
+        }
+    }
+
+    fn move_channel(&mut self, to: usize) {
+        let to = to.min(self.channels.len().saturating_sub(1));
+        if to != self.chan_sel {
+            self.chan_sel = to;
+            self.chan_moved = Some(Instant::now());
+        }
+    }
+
+    /// Searches under the search line: past ones holding what is typed.
+    fn search_matches(&self) -> Vec<String> {
+        let typed = self.input.as_deref().unwrap_or_default().trim().to_lowercase();
+        self.searches.iter().filter(|q| q.to_lowercase().contains(&typed)).take(8).cloned().collect()
+    }
+
+    fn search(&mut self, q: String) {
+        self.input = None;
+        self.search_pick = None;
+        let q = q.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        config::remember_search(&mut self.searches, &q);
+        self.tab = 2;
+        self.tabs[2] = Tab::new(Feed::Search(q));
+        self.load(2, false);
+    }
+
     fn play(&mut self, video: Video, at: f64) {
         self.play_with(video, at, false);
     }
@@ -311,8 +415,24 @@ impl App {
                     }
                     Err(e) => t.error = Some(e),
                 }
-                let ids: Vec<String> = self.tabs[tab].videos.iter().map(|v| v.id.clone()).collect();
-                self.thumbs.want(ids.iter().map(String::as_str), false);
+                // channel lists show no pictures
+                if tab < TAB_NAMES.len() {
+                    let ids: Vec<String> = self.tabs[tab].videos.iter().map(|v| v.id.clone()).collect();
+                    self.thumbs.want(ids.iter().map(String::as_str), false);
+                }
+            }
+            Msg::Channels(result) => {
+                self.channels_loading = false;
+                self.channels_loaded = true;
+                match result {
+                    Ok(list) => {
+                        self.channels_error = list.is_empty().then(|| "No subscriptions".to_string());
+                        self.channels = list;
+                        self.chan_sel = self.chan_sel.min(self.channels.len().saturating_sub(1));
+                        self.chan_moved = Some(Instant::now() - CHANNEL_REST);
+                    }
+                    Err(e) => self.channels_error = Some(e),
+                }
             }
             Msg::Accounts(list) => {
                 if let Some(a) = list.iter().find(|a| a.slot == self.client.account()) {
@@ -419,23 +539,42 @@ impl App {
             self.dirty = true;
             return;
         }
-        if let Some(input) = &mut self.input {
+        if self.input.is_some() {
+            let shown = self.search_matches().len();
+            let input = self.input.as_mut().expect("checked above");
             match key {
                 Key::Enter => {
-                    let q = input.trim().to_string();
+                    let q = match self.search_pick {
+                        Some(i) => self.search_matches().get(i).cloned().unwrap_or_default(),
+                        None => input.clone(),
+                    };
+                    self.search(q);
+                }
+                Key::Esc => {
                     self.input = None;
-                    if !q.is_empty() {
-                        self.tab = 2;
-                        self.tabs[2] = Tab::new(Feed::Search(q));
-                        self.load(2, false);
+                    self.search_pick = None;
+                }
+                // past searches: up goes into the list (it is drawn above the line)
+                Key::Up if shown > 0 => self.search_pick = Some(self.search_pick.map_or(0, |i| (i + 1).min(shown - 1))),
+                Key::Down => self.search_pick = self.search_pick.and_then(|i| i.checked_sub(1)),
+                Key::Tab => {
+                    if let Some(q) = self.search_pick.and_then(|i| self.search_matches().get(i).cloned()) {
+                        *self.input.as_mut().expect("checked above") = q;
+                        self.search_pick = None;
                     }
                 }
-                Key::Esc => self.input = None,
                 Key::Char('\u{7f}' | '\u{8}') => {
                     input.pop();
+                    self.search_pick = None;
                 }
-                Key::Char('\u{15}') => input.clear(),
-                Key::Char(c) if !c.is_control() => input.push(c),
+                Key::Char('\u{15}') => {
+                    input.clear();
+                    self.search_pick = None;
+                }
+                Key::Char(c) if !c.is_control() => {
+                    input.push(c);
+                    self.search_pick = None;
+                }
                 _ => {}
             }
             self.dirty = true;
@@ -505,9 +644,58 @@ impl App {
     }
 
     fn list_key(&mut self, key: Key) {
-        let (grid, step) = if self.config.grid { (true, self.grid_cols.max(1)) } else { (false, 1) };
+        if self.tab == 1 && key == Key::Char('c') {
+            self.config.by_channel = !self.config.by_channel;
+            self.chan_videos = false;
+            if self.config.by_channel {
+                self.load_channels();
+                self.say("subscriptions by channel");
+            } else {
+                self.load(1, false);
+                self.say("subscriptions: all videos");
+            }
+            return;
+        }
+        if self.channel_view() {
+            if !self.chan_videos {
+                let n = self.channels.len();
+                match key {
+                    Key::Down | Key::Char('j') => return self.move_channel(self.chan_sel + 1),
+                    Key::Up | Key::Char('k') => return self.move_channel(self.chan_sel.saturating_sub(1)),
+                    Key::Char('\u{4}') => return self.move_channel(self.chan_sel + 10),
+                    Key::Char('\u{15}') => return self.move_channel(self.chan_sel.saturating_sub(10)),
+                    Key::Char('g') => return self.move_channel(0),
+                    Key::Char('G') => return self.move_channel(n.saturating_sub(1)),
+                    Key::Right | Key::Char('l') | Key::Enter if n > 0 => {
+                        self.chan_moved = None;
+                        if self.channel_tab().is_some() {
+                            self.chan_videos = true;
+                        }
+                        return;
+                    }
+                    Key::Char('r') => {
+                        self.channels_loaded = false;
+                        self.load_channels();
+                        return;
+                    }
+                    Key::Char('o') => {
+                        if let Some(c) = self.channels.get(self.chan_sel) {
+                            open_in_browser(&format!("https://www.youtube.com/channel/{}", c.id));
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+            } else if matches!(key, Key::Left | Key::Char('h') | Key::Esc) {
+                self.chan_videos = false;
+                return;
+            }
+        }
+        let at = self.active_tab();
+        let in_channel = at != self.tab;
+        let (grid, step) = if self.config.grid && !in_channel { (true, self.grid_cols.max(1)) } else { (false, 1) };
         let rows_per_page = if grid { step * 2 } else { 8 };
-        let t = &mut self.tabs[self.tab];
+        let t = &mut self.tabs[at];
         let len = t.videos.len();
         match key {
             Key::Char('q') => self.quit = true,
@@ -523,18 +711,20 @@ impl App {
             Key::Char('\u{15}') => t.selected = t.selected.saturating_sub(rows_per_page),
             Key::Char('g') => t.selected = 0,
             Key::Char('G') => t.selected = len.saturating_sub(1),
-            Key::Char('/' | 's') => self.input = Some(String::new()),
-            Key::Char('r') => {
-                let tab = self.tab;
-                self.tabs[tab].loading = false;
-                self.load(tab, false);
+            Key::Char('/' | 's') => {
+                self.input = Some(String::new());
+                self.search_pick = None;
             }
-            Key::Enter | Key::Right | Key::Char('l') => {
+            Key::Char('r') => {
+                self.tabs[at].loading = false;
+                self.load(at, false);
+            }
+            Key::Enter | Key::Right | Key::Char('l') if !in_channel || key != Key::Right => {
                 if let Some(v) = t.videos.get(t.selected).cloned() {
                     if self.playing.as_ref().is_some_and(|(p, _)| p.id == v.id) {
                         self.show_player();
                     } else {
-                        self.from_tab = Some(self.tab);
+                        self.from_tab = Some(at);
                         self.play(v, 0.0);
                     }
                 }
@@ -562,10 +752,9 @@ impl App {
             }
             _ => {}
         }
-        let t = &self.tabs[self.tab];
+        let t = &self.tabs[at];
         if t.selected + 5.max(step * 3) >= t.videos.len() && t.next.is_some() {
-            let tab = self.tab;
-            self.load(tab, true);
+            self.load(at, true);
         }
     }
 
@@ -593,11 +782,16 @@ impl App {
         self.client.set_account(a.slot);
         self.config.account = a.slot;
         self.account_name = Some(a.name.clone());
+        self.tabs.truncate(TAB_NAMES.len());
         for t in self.tabs.iter_mut() {
             *t = Tab::new(t.feed.clone());
         }
+        self.chan_tabs.clear();
+        self.channels.clear();
+        (self.channels_loaded, self.channels_loading, self.channels_error) = (false, false, None);
+        (self.chan_sel, self.chan_scroll, self.chan_videos) = (0, 0, false);
         let tab = self.tab;
-        self.load(tab, false);
+        self.switch_tab(tab);
         self.say(format!("account: {} {}", a.name, a.line));
     }
 
@@ -611,6 +805,9 @@ impl App {
         self.tab = tab;
         if tab == 2 && matches!(&self.tabs[2].feed, Feed::Search(q) if q.is_empty()) {
             self.input = Some(String::new());
+            self.search_pick = None;
+        } else if tab == 1 && self.config.by_channel {
+            self.load_channels();
         } else if !self.tabs[tab].loaded {
             self.load(tab, false);
         }
@@ -673,7 +870,17 @@ impl App {
     fn mouse(&mut self, m: termio::Mouse) {
         use termio::Mouse;
         self.dirty = true;
-        if self.accounts.is_some() || self.input.is_some() {
+        if self.accounts.is_some() {
+            return;
+        }
+        if self.input.is_some() {
+            // only the past searches under the line take clicks
+            if let Mouse::Left(x, y) = m
+                && let Some(Hit::Search(i)) = self.hit(x, y)
+                && let Some(q) = self.search_matches().get(i).cloned()
+            {
+                self.search(q);
+            }
             return;
         }
         match (self.view, m) {
@@ -698,17 +905,38 @@ impl App {
                     p.set_paused(paused);
                 }
             }
-            (View::List, Mouse::WheelUp(..)) => self.list_key(Key::Up),
-            (View::List, Mouse::WheelDown(..)) => self.list_key(Key::Down),
+            (View::List, Mouse::WheelUp(x, _) | Mouse::WheelDown(x, _)) => {
+                if self.channel_view() {
+                    // the pane under the pointer
+                    self.chan_videos = x >= self.chan_split && self.shown_channel_tab().is_some();
+                }
+                self.list_key(if matches!(m, Mouse::WheelUp(..)) { Key::Up } else { Key::Down });
+            }
             (View::List, Mouse::Right(..)) => self.show_player(),
             (View::List, Mouse::Left(x, y)) => match self.hit(x, y) {
                 Some(Hit::Tab(i)) => self.switch_tab(i),
+                Some(Hit::Channel(i)) => {
+                    self.chan_videos = false;
+                    self.move_channel(i);
+                    // a click is a choice: no waiting for the selection to rest
+                    self.chan_moved = None;
+                    self.channel_tab();
+                }
                 Some(Hit::Video(i)) => {
-                    let t = &mut self.tabs[self.tab];
+                    if self.channel_view() {
+                        self.chan_videos = true;
+                    }
+                    let at = self.active_tab();
+                    let t = &mut self.tabs[at];
                     if t.selected == i {
                         self.list_key(Key::Enter);
                     } else if i < t.videos.len() {
                         t.selected = i;
+                    }
+                }
+                Some(Hit::Search(i)) => {
+                    if let Some(q) = self.search_matches().get(i).cloned() {
+                        self.search(q);
                     }
                 }
                 _ => {}
@@ -760,6 +988,8 @@ impl App {
             left = format!("{icon} {}  {} / {}{then}", v.title, now_secs(p.clock()), total);
         }
         let hints = match self.view {
+            View::List if self.channel_view() => "↑↓ move  ←→ channels/videos  enter play  c all videos  / search  1-5 tabs  w video  q quit",
+            View::List if self.tab == 1 => "enter play  c by channel  v grid/list  / search  1-5 tabs  w video  space pause  q quit",
             View::List => "enter play  v grid/list  / search  1-5 tabs  a account  w video  space pause  e at end  q quit",
             View::Player => "space pause  ←→ 5s  ↑↓ 1m  p n prev next  l loop  +- vol  r quality  z size  g style  esc list",
         };
@@ -815,13 +1045,113 @@ impl App {
         };
         let _ = write!(out, "\x1b[1;{}H{DIM}{account}\x1b[0m", cols.saturating_sub(account.width()));
         self.visible.clear();
-        if self.config.grid {
+        if self.tab == 1 && self.config.by_channel {
+            self.clear_grid(out);
+            if self.thumb_shown
+                && let Some(k) = &self.thumb_kitty
+            {
+                k.delete(out);
+                self.thumb_shown = false;
+            }
+            self.draw_channels(out, size);
+        } else if self.config.grid {
             self.draw_grid(out, size);
         } else {
             self.clear_grid(out);
             self.draw_rows(out, size);
         }
         self.draw_overlays(out, size);
+    }
+
+    /// Subscriptions by channel: the channels on the left half, the chosen
+    /// one's videos on the right.
+    fn draw_channels(&mut self, out: &mut Vec<u8>, size: term::Size) {
+        let (cols, rows) = (usize::from(size.cols), usize::from(size.rows));
+        let left_w = (cols / 2).max(16).min(cols.saturating_sub(10));
+        let right = left_w + 2;
+        let right_w = cols.saturating_sub(right + 1);
+        self.chan_split = left_w as u16;
+        let body = rows.saturating_sub(3);
+        // channels: one line each
+        if self.chan_sel < self.chan_scroll {
+            self.chan_scroll = self.chan_sel;
+        }
+        if self.chan_sel >= self.chan_scroll + body {
+            self.chan_scroll = self.chan_sel + 1 - body;
+        }
+        let msg = if self.channels.is_empty() {
+            if self.channels_loading || !self.channels_loaded { Some("loading channels…".to_string()) } else { self.channels_error.clone() }
+        } else {
+            None
+        };
+        if let Some(m) = msg {
+            for (i, line) in wrap(&m, left_w.saturating_sub(4), 4).iter().enumerate() {
+                let _ = write!(out, "\x1b[{};3H{DIM}{line}\x1b[0m", 3 + i);
+            }
+        }
+        let focus_left = !self.chan_videos;
+        for (i, c) in self.channels.iter().enumerate().skip(self.chan_scroll).take(body) {
+            let row = 3 + i - self.chan_scroll;
+            let selected = i == self.chan_sel;
+            let bg = if selected { SELECT_BG } else { "" };
+            let mark = if selected && focus_left { format!("{ACCENT}▌ ") } else if selected { format!("{DIM}▌ ") } else { "  ".into() };
+            let name_w = c.name.width().min(left_w.saturating_sub(3));
+            let info_w = left_w.saturating_sub(3 + name_w + 2);
+            let name_style = if selected { format!("\x1b[1m{ACCENT}") } else { "\x1b[1m".to_string() };
+            let _ = write!(
+                out,
+                "\x1b[{row};1H{bg}{mark}\x1b[0m{bg}{name_style}{}\x1b[0m{bg}  {DIM}{}\x1b[0m",
+                fit(&c.name, name_w),
+                fit(&c.info, info_w)
+            );
+            self.hits.push(((row - 1) as u16, row as u16, 0, left_w as u16, Hit::Channel(i)));
+        }
+        for row in 3..rows.saturating_sub(1) {
+            let _ = write!(out, "\x1b[{row};{}H{DIM}│\x1b[0m", left_w + 1);
+        }
+        // the chosen channel's videos: two lines each and a gap
+        let Some(at) = self.shown_channel_tab() else {
+            if !self.channels.is_empty() {
+                let _ = write!(out, "\x1b[3;{right}H{DIM}{}\x1b[0m", fit("loading…", right_w));
+            }
+            return;
+        };
+        let playing_id = self.playing.as_ref().map(|(v, _)| v.id.clone());
+        let focus_right = self.chan_videos;
+        let per_page = (body / 3).max(1);
+        let t = &mut self.tabs[at];
+        if t.selected < t.scroll {
+            t.scroll = t.selected;
+        }
+        if t.selected >= t.scroll + per_page {
+            t.scroll = t.selected + 1 - per_page;
+        }
+        if t.videos.is_empty() {
+            let m = if t.loading || !t.loaded { "loading…".to_string() } else { t.error.clone().unwrap_or_else(|| "No videos".into()) };
+            for (i, line) in wrap(&m, right_w, 4).iter().enumerate() {
+                let _ = write!(out, "\x1b[{};{right}H{DIM}{line}\x1b[0m", 3 + i);
+            }
+        }
+        for (i, v) in t.videos.iter().enumerate().skip(t.scroll).take(per_page) {
+            let row = 3 + (i - t.scroll) * 3;
+            let selected = i == t.selected;
+            let bg = if selected && focus_right { SELECT_BG } else { "" };
+            let mark = if playing_id.as_deref() == Some(&v.id) {
+                format!("{ACCENT}▶ ")
+            } else if selected && focus_right {
+                format!("{ACCENT}▌ ")
+            } else {
+                "  ".into()
+            };
+            let dur = if v.duration.is_empty() { String::new() } else { format!(" {}", v.duration) };
+            let tw = right_w.saturating_sub(3 + dur.width());
+            let _ = write!(out, "\x1b[{row};{right}H{bg}{mark}\x1b[0m{bg}\x1b[1m{}\x1b[0m{bg}{DIM}{dur} \x1b[0m", fit(&v.title, tw));
+            let _ = write!(out, "\x1b[{};{right}H{bg}  {DIM}{}\x1b[0m", row + 1, fit(&v.info, right_w.saturating_sub(2)));
+            self.hits.push(((row - 1) as u16, (row + 1) as u16, (right - 1) as u16, cols as u16, Hit::Video(i)));
+        }
+        if t.loading && !t.videos.is_empty() {
+            let _ = write!(out, "\x1b[{};{right}H{DIM}loading more…\x1b[0m", rows - 1);
+        }
     }
 
     fn clear_grid(&mut self, out: &mut Vec<u8>) {
@@ -1041,6 +1371,23 @@ impl App {
     fn draw_overlays(&mut self, out: &mut Vec<u8>, size: term::Size) {
         let (cols, rows) = (usize::from(size.cols), usize::from(size.rows));
         let _ = write!(out, "\x1b[{rows};1H{}\x1b[0m\x1b[K", self.status_line(cols));
+        if self.input.is_some() {
+            // past searches above the search line, newest nearest to it
+            let list = self.search_matches();
+            let w = list.iter().map(|q| q.width()).max().unwrap_or(0).max(36).min(cols.saturating_sub(4)) + 4;
+            if !list.is_empty() {
+                let top = rows.saturating_sub(list.len() + 2);
+                let _ = write!(out, "\x1b[{};1H\x1b[48;2;30;30;38m {DIM}{}\x1b[0m", top + 1, fit("recent searches  ↑↓ pick  tab edit", w - 1));
+                for (i, q) in list.iter().enumerate() {
+                    let row = rows - 1 - i;
+                    let picked = self.search_pick == Some(i);
+                    let bg = if picked { SELECT_BG } else { "\x1b[48;2;30;30;38m" };
+                    let mark = if picked { format!("{ACCENT}▌") } else { " ".into() };
+                    let _ = write!(out, "\x1b[{row};1H{bg}{mark}\x1b[0m{bg} {}\x1b[0m", fit(q, w - 2));
+                    self.hits.push(((row - 1) as u16, row as u16, 0, w as u16, Hit::Search(i)));
+                }
+            }
+        }
         if let Some(list) = &self.accounts {
             let w = 50.min(cols.saturating_sub(4));
             let h = list.len().max(1) + 4;
@@ -1420,6 +1767,18 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
         thumbs: thumb_cache,
         visible: HashSet::new(),
         hits: Vec::new(),
+        channels: Vec::new(),
+        channels_loading: false,
+        channels_loaded: false,
+        channels_error: None,
+        chan_sel: 0,
+        chan_scroll: 0,
+        chan_videos: false,
+        chan_tabs: HashMap::new(),
+        chan_moved: None,
+        chan_split: 0,
+        searches: config::searches(),
+        search_pick: None,
         timeline: std::cell::Cell::new((0, 0, 0)),
         loop_from: None,
         transfer,
@@ -1478,6 +1837,12 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
         }
         while let Ok(msg) = app.rx.try_recv() {
             app.handle(msg);
+        }
+        // the channel selection rested: its videos
+        if app.chan_moved.is_some_and(|t| t.elapsed() >= CHANNEL_REST) && app.channel_view() {
+            app.chan_moved = None;
+            app.channel_tab();
+            app.dirty = true;
         }
         let tick = app.playing.as_mut().map_or(player::Tick::Playing, |(_, p)| p.tick());
         // refusals count only in a row: sound from the new URLs clears them
