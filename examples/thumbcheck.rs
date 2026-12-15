@@ -1,17 +1,12 @@
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let img = image::open(&a[1]).unwrap().to_rgba8();
-    let cell = (a[3].parse().unwrap(), a[4].parse().unwrap());
-    for name in ["image", "over-mini", "half"] {
-        let style = underlay::Style::from_name(name).unwrap();
-        let mut opts = underlay::Options::new(36, 10, cell);
-        opts.max_layer_pixels = 8_000_000;
-        let f = underlay::render(&img, style, &opts);
-        if let Some(l) = &f.layer {
-            l.save(format!("{}/{name}.png", a[2])).unwrap();
-            println!("{name}: layer {}x{}", l.width(), l.height());
-        } else {
-            println!("{name}: text only");
-        }
+    let (cw, ch): (u16, u16) = (a[3].parse().unwrap(), a[4].parse().unwrap());
+    for k in [1u16, 2] {
+        let opts = underlay::Options::new(36 * k, 10 * k, (cw / k, ch / k));
+        let f = underlay::render(&img, underlay::Style::Mini, &opts);
+        let l = f.layer.unwrap();
+        l.save(format!("{}/mini{k}.png", a[2])).unwrap();
+        println!("x{k}: {}x{}", l.width(), l.height());
     }
 }

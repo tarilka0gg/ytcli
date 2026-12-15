@@ -43,6 +43,7 @@ Needs `yt-dlp` and `ffmpeg`.
 | `↓`/`↑` | 1 min back / forward |
 | `+`/`-`, `m` | volume, mute |
 | `g`/`G` | underlay style (mini ASCII, Braille, letters, half blocks…) |
+| `z` | ASCII size: 1x / 1.5x / 2x / 3x finer than the terminal grid |
 | `r` | quality: up to 360p / 480p / 720p / 1080p |
 | `esc` | back to the list, sound keeps playing |
 | `q` | stop |

@@ -424,6 +424,7 @@ impl App {
                 self.play(video, at);
             }
             Key::Char('o') => open_in_browser(&video.url()),
+            Key::Char('z') => self.next_scale(),
             Key::Esc | Key::Char('b' | '\u{7f}') => self.show_list(),
             Key::Char('q' | 'x') => {
                 self.playing = None;
@@ -465,6 +466,7 @@ impl App {
                 }
             }
             Key::Char('v') => self.show_player(),
+            Key::Char('z') => self.next_scale(),
             Key::Char(' ') => {
                 if let Some((_, p)) = &mut self.playing {
                     let paused = !p.paused();
@@ -487,6 +489,12 @@ impl App {
             self.load(tab, true);
         }
         self.want_thumb();
+    }
+
+    fn next_scale(&mut self) {
+        let i = config::SCALES.iter().position(|s| (*s - self.config.scale).abs() < 0.01).map_or(0, |i| (i + 1) % config::SCALES.len());
+        self.config.scale = config::SCALES[i];
+        self.say(format!("ASCII size: {}x finer", self.config.scale));
     }
 
     fn switch_tab(&mut self, tab: usize) {
@@ -519,7 +527,7 @@ impl App {
         }
         let hints = match self.view {
             View::List => "enter play  / search  1-5 tabs  v video  space pause  o browser  q quit",
-            View::Player => "space pause  ←→ 5s  ↑↓ 1m  +- vol  g style  r quality  esc list  q stop",
+            View::Player => "space pause  ←→ 5s  ↑↓ 1m  +- vol  g style  z size  r quality  esc list  q stop",
         };
         let hints_w = hints.width();
         if left.is_empty() {
@@ -625,13 +633,15 @@ impl App {
             if let Some(Some(img)) = self.thumbs.get(&v.id) {
                 // same underlay style as the video (the plain picture only for `image`)
                 let style = if self.thumb_kitty.is_some() { self.config.style } else { self.config.style.fallback() };
-                let opts = Options::new(w as u16, h as u16, self.cell);
-                let frame = underlay::render(img, style, &opts);
+                let (frame, fine) = art(img, style, w as u16, h as u16, self.cell, self.config.scale);
                 if let (Some(layer), Some(k)) = (&frame.layer, &mut self.thumb_kitty) {
-                    let _ = k.place(out, layer, col as u16 - 1, 2, frame.cols, frame.layer_rows, true);
+                    let (lc, lr) = if fine { (w as u16, h as u16) } else { (frame.cols, frame.layer_rows) };
+                    let _ = k.place(out, layer, col as u16 - 1, 2, lc, lr, true);
                     placed = true;
                 }
-                frame.write_text(out, col as u16 - 1, 2);
+                if !fine {
+                    frame.write_text(out, col as u16 - 1, 2);
+                }
             }
             let mut row = 3 + h + 1;
             for line in wrap(&v.title, w, 3) {
@@ -683,12 +693,11 @@ impl App {
                 let _ = k.place(out, img, (cols - c) / 2, (area_rows - r) / 2, c, r, true);
                 self.video_shown = true;
             } else {
-                let mut opts = Options::new(cols, area_rows, self.cell);
-                opts.max_layer_pixels = 2_000_000;
-                let frame = underlay::render(img, style, &opts);
+                let (frame, fine) = art(img, style, cols, area_rows, self.cell, self.config.scale);
                 match (&frame.layer, &mut self.video_kitty) {
                     (Some(layer), Some(k)) => {
-                        let _ = k.place(out, layer, 0, 0, frame.cols, frame.layer_rows, true);
+                        let (lc, lr) = if fine { (cols, area_rows) } else { (frame.cols, frame.layer_rows) };
+                        let _ = k.place(out, layer, 0, 0, lc, lr, true);
                         self.video_shown = true;
                     }
                     (None, Some(k)) if self.video_shown => {
@@ -697,7 +706,9 @@ impl App {
                     }
                     _ => {}
                 }
-                frame.write_text(out, 0, 0);
+                if !fine {
+                    frame.write_text(out, 0, 0);
+                }
             }
         } else if full {
             let msg = match &self.playing {
@@ -726,8 +737,9 @@ impl App {
         let (cw, ch) = (f32::from(self.cell.0.max(1)), f32::from(self.cell.1.max(1)));
         let (aw, ah) = (f32::from(size.cols) * cw, f32::from(size.rows.saturating_sub(1).max(1)) * ch);
         let scale = (aw / vw).min(ah / vh);
-        let w = (vw * scale / (cw / 2.0)).round().min(vw);
-        let h = (vh * scale / (ch / 4.0)).round().min(vh);
+        let fine = if matches!(style, Style::OverMini | Style::EdgeMini | Style::Mini) { self.config.scale.max(1.0) } else { 1.0 };
+        let w = (vw * scale * fine / (cw / 2.0)).round().min(vw);
+        let h = (vh * scale * fine / (ch / 4.0)).round().min(vh);
         Some((w as u32, h as u32))
     }
 
@@ -762,6 +774,27 @@ impl App {
             "─".repeat(bar_w.saturating_sub(filled)),
         )
     }
+}
+
+/// Draw `img` over `cols` x `rows` cells. With `scale` above 1 the mini-ASCII
+/// styles draw their layer alone on a finer grid (smaller characters); the
+/// result's layer then covers `cols` x `rows` and its text is not used.
+fn art(img: &RgbaImage, style: Style, cols: u16, rows: u16, cell: (u16, u16), scale: f32) -> (underlay::Frame, bool) {
+    let mini = matches!(style, Style::OverMini | Style::EdgeMini | Style::Mini);
+    if scale > 1.01 && mini {
+        let fine_cols = ((f32::from(cols) * scale).round() as u16).max(1);
+        let fine_rows = ((f32::from(rows) * scale).round() as u16).max(1);
+        let fine_cell = (
+            ((f32::from(cell.0) / scale).round() as u16).max(2),
+            ((f32::from(cell.1) / scale).round() as u16).max(4),
+        );
+        let mut opts = Options::new(fine_cols, fine_rows, fine_cell);
+        opts.max_layer_pixels = 4_000_000;
+        return (underlay::render(img, Style::Mini, &opts), true);
+    }
+    let mut opts = Options::new(cols, rows, cell);
+    opts.max_layer_pixels = 2_000_000;
+    (underlay::render(img, style, &opts), false)
 }
 
 fn open_in_browser(url: &str) {
