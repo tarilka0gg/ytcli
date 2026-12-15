@@ -1201,7 +1201,8 @@ impl App {
         let tile_h = thumb_h + 4;
         let vis_rows = (rows.saturating_sub(3) / tile_h).max(1);
         // the rows below the full ones: one more row of tiles, cut off
-        let bottom = 2 + rows.saturating_sub(3);
+        // 0-based, exclusive: the status line and the hints stay free
+        let bottom = rows.saturating_sub(2);
         let drawn_rows = if bottom.saturating_sub(2 + vis_rows * tile_h) >= 2 { vis_rows + 1 } else { vis_rows };
         self.grid_cols = ncols;
         let style = if self.transfer.is_some() { self.config.style } else { self.config.style.fallback() };
@@ -1241,7 +1242,7 @@ impl App {
             let (x, y) = (x0 + (i % ncols) * (tile_w + gap), 2 + (i / ncols) * tile_h);
             self.visible.insert(v.id.clone());
             self.hits.push((y as u16, (y + tile_h).min(bottom) as u16, x as u16, (x + tile_w) as u16, Hit::Video(first + i)));
-            let cut = y + tile_h > bottom;
+            let cut = y + tile_h - 1 > bottom;
             match self.thumbs.render(&v.id, style, tile_w as u16, thumb_h as u16, self.cell, self.config.scale) {
                 Some(r) => {
                     let (frame, fine) = (&r.0, r.1);
