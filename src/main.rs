@@ -103,6 +103,8 @@ struct App {
     thumb_kitty: Option<Kitty>,
     thumb_shown: bool,
     video_shown: bool,
+    /// Text (letters or "loading…") is on the video area.
+    video_text: bool,
     last_frame: Option<RgbaImage>,
     cookie_file: Option<PathBuf>,
     muted_from: Option<f32>,
@@ -786,6 +788,11 @@ impl App {
                 self.video_shown = true;
             } else {
                 let (frame, fine) = art(img, style, cols, area_rows, self.cell, self.config.scale);
+                if fine && self.video_text {
+                    // no text layer at this size: wipe "loading…" and old letters
+                    out.extend_from_slice(b"\x1b[0m\x1b[2J");
+                }
+                self.video_text = !fine;
                 match (&frame.layer, &mut self.video_kitty) {
                     (Some(layer), Some(k)) => {
                         let (lc, lr) = if fine { (cols, area_rows) } else { (frame.cols, frame.layer_rows) };
@@ -807,6 +814,7 @@ impl App {
                 Some((_, p)) if !p.has_video() => "(no picture)",
                 _ => "loading…",
             };
+            self.video_text = true;
             let _ = write!(out, "\x1b[{};{}H{DIM}{msg}\x1b[0m", area_rows / 2 + 1, (cols as usize).saturating_sub(msg.len()) / 2 + 1);
         }
         let line = self.player_bar(usize::from(cols));
@@ -989,6 +997,7 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
         thumb_kitty: transfer.map(|t| Kitty::new(t, THUMB_ID)),
         thumb_shown: false,
         video_shown: false,
+        video_text: false,
         last_frame: None,
         cookie_file,
         muted_from: None,
