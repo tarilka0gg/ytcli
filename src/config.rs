@@ -34,6 +34,17 @@ pub fn dir() -> PathBuf {
         .join("ytcli")
 }
 
+/// The next underlay style, skipping the plain picture: video is always drawn as art.
+pub fn step_style(style: Style, forward: bool) -> Style {
+    let mut s = style;
+    loop {
+        s = if forward { s.next() } else { s.previous() };
+        if s != Style::Image {
+            return s;
+        }
+    }
+}
+
 impl Config {
     pub fn load() -> Config {
         let mut c = Config::default();
@@ -45,7 +56,7 @@ impl Config {
             let v = v.trim();
             match k.trim() {
                 "volume" => c.volume = v.parse::<f32>().map_or(c.volume, |x| x.clamp(0.0, 1.0)),
-                "style" => c.style = Style::from_name(v).unwrap_or(c.style),
+                "style" => c.style = Style::from_name(v).filter(|s| *s != Style::Image).unwrap_or(c.style),
                 "quality" => c.quality = v.parse().unwrap_or(c.quality),
                 "cookies" if !v.is_empty() => c.cookies = Some(PathBuf::from(v)),
                 _ => {}

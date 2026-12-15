@@ -12,7 +12,7 @@ drawn by [underlay](https://github.com/tarilka0gg/underlay).
 - **Tabs:** Home, Subscriptions, Search, History, Watch later.
 - **Light:** video is drawn with underlay (over-mini: letters over a half-size
   ASCII layer, like mcli), decoded straight at the size of its sample grid;
-  `g` switches style, including `image`, the plain picture. The picture goes
+  `g` switches between underlay's styles. The picture goes
   to the terminal through shared memory and the
   terminal scales it, so `yt` itself uses ~3 % of one core at 720p. ffmpeg
   decodes H.264 with a few threads (~7 %).
@@ -42,7 +42,7 @@ Needs `yt-dlp` and `ffmpeg`.
 | `←`/`→` | 5 s back / forward |
 | `↓`/`↑` | 1 min back / forward |
 | `+`/`-`, `m` | volume, mute |
-| `g`/`G` | picture style (image, half blocks, Braille, letters…) |
+| `g`/`G` | underlay style (mini ASCII, Braille, letters, half blocks…) |
 | `r` | quality: up to 360p / 480p / 720p / 1080p |
 | `esc` | back to the list, sound keeps playing |
 | `q` | stop |

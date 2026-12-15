@@ -409,11 +409,11 @@ impl App {
                 }
             },
             Key::Char('g') | Key::Tab => {
-                self.config.style = self.config.style.next();
+                self.config.style = config::step_style(self.config.style, true);
                 self.say(format!("style: {}", self.config.style.name()));
             }
             Key::Char('G') | Key::BackTab => {
-                self.config.style = self.config.style.previous();
+                self.config.style = config::step_style(self.config.style, false);
                 self.say(format!("style: {}", self.config.style.name()));
             }
             Key::Char('r') => {
