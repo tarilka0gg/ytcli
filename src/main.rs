@@ -402,12 +402,27 @@ impl App {
         std::thread::spawn(move || {
             // YouTube's player API first (one request, no Python); yt-dlp
             // for what it refuses, and after a stream from it was refused
+            // every step's reason is kept: the last one alone (yt-dlp signed
+            // in) rarely says why the first ones failed
+            let mut why: Vec<String> = Vec::new();
+            let mut note = |step: &str, r: &Result<player::Stream, String>| {
+                if let Err(e) = r {
+                    let e = e.trim();
+                    let e = e.strip_prefix("yt-dlp: ").unwrap_or(e);
+                    if !e.is_empty() && !why.iter().any(|w| w.ends_with(e)) {
+                        why.push(format!("{step}: {e}"));
+                    }
+                }
+            };
             let mut result = if full { Err(String::new()) } else { streams::resolve(&video.id, quality) };
+            note("YouTube", &result);
             if result.is_err() {
                 result = player::resolve(&video.id, quality, None, full);
+                note("yt-dlp", &result);
             }
             if result.is_err() && !full {
                 result = player::resolve(&video.id, quality, None, true);
+                note("yt-dlp", &result);
             }
             // age-restricted or members-only: try again signed in
             if result.is_err()
@@ -415,7 +430,9 @@ impl App {
                 && jar.write_netscape(&path).is_ok()
             {
                 result = player::resolve(&video.id, quality, Some(&path), true);
+                note("yt-dlp signed in", &result);
             }
+            let result = result.map_err(|e| if why.is_empty() { e } else { why.join("  ·  ") });
             let _ = tx.send(Msg::Resolved { video, at, result: result.map(Box::new) });
             termio::wake();
         });
@@ -519,7 +536,12 @@ impl App {
                             Err(e) => self.say(e),
                         }
                     }
-                    Err(e) => self.say(e),
+                    Err(e) => {
+                        // the whole reason, to read or send on after the
+                        // status line has moved on
+                        let logged = log_error(&video.id, &e);
+                        self.say(if logged { format!("{e}  (all of it: ~/.cache/ytcli/errors.log)") } else { e });
+                    }
                 }
             }
         }
@@ -1706,6 +1728,29 @@ extern "C" fn on_stop_signal(_: libc::c_int) {
     STOP.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Append a failure to `~/.cache/ytcli/errors.log` (cut back to its last
+/// half once past 64 KiB).
+fn log_error(id: &str, why: &str) -> bool {
+    use std::io::Write as _;
+    let dir = std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))
+        .map(|d| d.join("ytcli"));
+    let Some(dir) = dir else { return false };
+    let path = dir.join("errors.log");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+    if let Ok(old) = std::fs::read(&path)
+        && old.len() > 64 << 10
+    {
+        let _ = std::fs::write(&path, &old[old.len() / 2..]);
+    }
+    let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let line = format!("{when} {id} yt {}: {}\n", env!("CARGO_PKG_VERSION"), why.replace('\n', " "));
+    std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| f.write_all(line.as_bytes())).is_ok()
+}
+
 fn main() {
     // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
     unsafe {
@@ -1907,6 +1952,7 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
             app.refetched = (video.id.clone(), tries);
             streams::forget_visitor();
             app.last_frame = None;
+            let why = p.last_error();
             if tries <= 4 {
                 let at = p.clock();
                 drop(p);
@@ -1914,7 +1960,9 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
                 app.play_with(video, at, tries >= 3);
             } else {
                 app.view = View::List;
-                app.say("YouTube refused this stream 4 times in a row");
+                let what = format!("YouTube refused this stream 4 times in a row{}", if why.is_empty() { String::new() } else { format!(" (ffmpeg: {why})") });
+                let logged = log_error(&video.id, &what);
+                app.say(if logged { format!("{what}  (all of it: ~/.cache/ytcli/errors.log)") } else { what });
             }
         }
         if tick == player::Tick::Ended {

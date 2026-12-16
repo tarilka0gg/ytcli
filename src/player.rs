@@ -83,7 +83,10 @@ pub fn resolve(id: &str, quality: u32, cookies: Option<&Path>, js: bool) -> Resu
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
         .output()
-        .map_err(|e| format!("yt-dlp: {e}"))?;
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => "yt-dlp: not installed (needed when YouTube refuses yt's own request)".to_string(),
+            _ => format!("yt-dlp: {e}"),
+        })?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         let line = err
@@ -210,6 +213,8 @@ struct Shared {
     silent_ends: AtomicU32,
     /// Any sound at all from this stream yet.
     heard_any: AtomicBool,
+    /// The sound decoder's last error line (e.g. an HTTP 403), for the log.
+    last_error: Mutex<String>,
     starved: AtomicBool,
     record: Mutex<Record>,
 }
@@ -332,8 +337,20 @@ fn audio_decoder(stream: &Stream, at: f64, shared: Arc<Shared>, prod: Arc<Mutex<
     let mut cmd = Command::new("ffmpeg");
     ffmpeg_input(&mut cmd, &stream.audio, at, stream.live, stream.user_agent.as_deref());
     cmd.args(["-vn", "-sn", "-threads", "1", "-ac", "2", "-ar", &shared.rate.to_string(), "-f", "f32le", "-"]);
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
     let mut out = child.stdout.take()?;
+    if let Some(err) = child.stderr.take() {
+        let shared = shared.clone();
+        std::thread::spawn(move || {
+            use std::io::BufRead as _;
+            for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
+                let line = line.trim();
+                if !line.is_empty() {
+                    *shared.last_error.lock().unwrap_or_else(|e| e.into_inner()) = line.chars().take(300).collect();
+                }
+            }
+        });
+    }
     std::thread::spawn(move || {
         let current = |sh: &Shared| sh.generation.load(Ordering::Acquire) == generation;
         // the callback must empty the old ring first, or it drops our start
@@ -618,6 +635,7 @@ impl Playback {
             ended: AtomicBool::new(false),
             silent_ends: AtomicU32::new(0),
             heard_any: AtomicBool::new(false),
+            last_error: Mutex::new(String::new()),
             starved: AtomicBool::new(true),
             record: Mutex::new(Record { before: 0, real: 0, play_at: u64::MAX }),
         });
@@ -650,6 +668,11 @@ impl Playback {
     }
 
     /// Sound has come from this stream: its URLs work.
+    /// What the sound decoder said last, if anything.
+    pub fn last_error(&self) -> String {
+        self.shared.last_error.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     pub fn heard(&self) -> bool {
         self.shared.heard_any.load(Ordering::Relaxed)
     }
@@ -930,6 +953,7 @@ mod tests {
             ended: AtomicBool::new(false),
             silent_ends: AtomicU32::new(0),
             heard_any: AtomicBool::new(false),
+            last_error: Mutex::new(String::new()),
             starved: AtomicBool::new(false),
             record: Mutex::new(Record { before: 48_000, real: 4096, play_at: u64::MAX }),
         };

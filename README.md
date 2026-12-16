@@ -51,7 +51,7 @@ Packages for the build:
 | Arch | `alsa-lib` `pkgconf` |
 | Debian / Ubuntu | `libasound2-dev` `pkg-config` `build-essential` |
 
-At runtime it needs `ffmpeg`, and `yt-dlp` for live streams and videos that need a sign-in. On PipeWire systems, ALSA must reach PipeWire: install your distro's `pipewire-alsa`, or put this in `~/.asoundrc`:
+At runtime it needs `ffmpeg`, and a recent `yt-dlp` for live streams, videos that need a sign-in, and whenever YouTube refuses `yt`'s own request. Distro packages of `yt-dlp` are often too old for YouTube; `pip install -U yt-dlp` or `yt-dlp -U` keeps it current. On PipeWire systems, ALSA must reach PipeWire: install your distro's `pipewire-alsa`, or put this in `~/.asoundrc`:
 
 ```
 pcm.!default { type pipewire }
@@ -119,6 +119,16 @@ browses without your account. `YT_GRAPHICS=none|direct|zlib|shm` overrides
 the terminal graphics detection and `YT_AUDIO_PERIOD` the audio period
 (default 4096 frames).
 
+
+## Troubleshooting
+
+When a video does not play, the status line says why, and `~/.cache/ytcli/errors.log` keeps every reason in full: what YouTube answered `yt`, what `yt-dlp` said, and ffmpeg's error when a stream was refused.
+
+- **`yt-dlp: not installed`**: install it; `yt` needs it when YouTube refuses its own request.
+- **`The page needs to be reloaded`** and other `yt-dlp` errors: update `yt-dlp` (`yt-dlp -U`, or `pip install -U yt-dlp`).
+- **`YouTube refused this stream 4 times in a row`**: YouTube gave links but refused to send the video, which usually depends on the network: VPNs and some regions get this. Try without the VPN or with another exit, and update `yt-dlp`.
+
+When reporting a problem, include the lines from `errors.log`, plus `yt-dlp --version` and `ffmpeg -version | head -1`.
 
 ## Licence
 
