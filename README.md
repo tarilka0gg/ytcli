@@ -51,11 +51,27 @@ Packages for the build:
 | Arch | `alsa-lib` `pkgconf` |
 | Debian / Ubuntu | `libasound2-dev` `pkg-config` `build-essential` |
 
-At runtime it needs `ffmpeg`, and a recent `yt-dlp` for live streams, videos that need a sign-in, and whenever YouTube refuses `yt`'s own request. Distro packages of `yt-dlp` are often too old for YouTube; `pip install -U yt-dlp` or `yt-dlp -U` keeps it current. On PipeWire systems, ALSA must reach PipeWire: install your distro's `pipewire-alsa`, or put this in `~/.asoundrc`:
+At runtime it needs:
+
+- `ffmpeg`
+- a recent `yt-dlp`, for live streams, videos that need a sign-in, and whenever YouTube refuses `yt`'s own request. Distro packages of `yt-dlp` are often too old for YouTube: install it with `pipx install yt-dlp` (update with `pipx upgrade yt-dlp`), or take the standalone file from [its releases](https://github.com/yt-dlp/yt-dlp/releases/latest) (update with `yt-dlp -U`).
+- [deno](https://deno.com) (or node), which `yt-dlp` needs to get YouTube's formats: `curl -fsSL https://deno.land/install.sh | sh`, or `deno` on Arch.
+
+On PipeWire systems, ALSA must reach PipeWire: install your distro's `pipewire-alsa`, or put this in `~/.asoundrc`:
 
 ```
 pcm.!default { type pipewire }
 ctl.!default { type pipewire }
+```
+
+To update, pull and build again, and keep `yt-dlp` current too:
+
+```sh
+cd ytcli
+git pull
+cargo build --release
+install -Dm755 target/release/yt ~/.local/bin/yt
+pipx upgrade yt-dlp    # or yt-dlp -U for the standalone file
 ```
 
 ## Use
@@ -125,8 +141,8 @@ the terminal graphics detection and `YT_AUDIO_PERIOD` the audio period
 When a video does not play, the status line says why, and `~/.cache/ytcli/errors.log` keeps every reason in full: what YouTube answered `yt`, what `yt-dlp` said, and ffmpeg's error when a stream was refused.
 
 - **`yt-dlp: not installed`**: install it; `yt` needs it when YouTube refuses its own request.
-- **No `errors.log`**: it is written by `yt` versions from 16 December 2026 on, at the first video that fails; pull and reinstall an older build.
-- **`The page needs to be reloaded`** and other `yt-dlp` errors: update `yt-dlp` (`yt-dlp -U`, or `pip install -U yt-dlp`).
+- **No `errors.log`**: it appears at the first video that fails, and only in builds from 16 December 2026 on; update `yt` (above) if yours is older.
+- **`The page needs to be reloaded`** and other `yt-dlp` errors: update `yt-dlp` (`pipx upgrade yt-dlp`, or `yt-dlp -U`).
 - **`Requested format is not available`**: `yt-dlp` got no video formats. Update it, and install [deno](https://deno.com): a current `yt-dlp` needs a JavaScript runtime for YouTube. Age-restricted videos also need you signed in.
 - **`YouTube refused this stream 4 times in a row`**: YouTube gave links but refused to send the video, which usually depends on the network: VPNs and some regions get this. Try without the VPN or with another exit, and update `yt-dlp`.
 
