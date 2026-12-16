@@ -108,7 +108,7 @@ pipx upgrade yt-dlp    # or yt-dlp -U for the standalone file
 | `+`/`-`, `m` | volume, mute |
 | `g`/`G` | style: over-mini / edge-mini / mini |
 | `e` | when it finishes: play the next video of the list / repeat / stop |
-| `z` | ASCII size: 1x / 1.5x / 2x / 3x / 5x finer than the terminal grid |
+| `z` | ASCII size: 1x / 2x / 3x / 4x / 5x finer than the terminal grid |
 | `s` | SponsorBlock on/off: skips sponsor reads, self-promotion and subscribe reminders (on by default) |
 | `r` | quality: up to 360p … 4320p |
 | `esc` | back to the list, sound keeps playing |

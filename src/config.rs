@@ -40,7 +40,7 @@ impl AtEnd {
     }
 }
 /// How much finer than the terminal grid the mini ASCII is drawn.
-pub const SCALES: [f32; 5] = [1.0, 1.5, 2.0, 3.0, 5.0];
+pub const SCALES: [f32; 5] = [1.0, 2.0, 3.0, 4.0, 5.0];
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -111,7 +111,8 @@ impl Config {
                 "quality" => c.quality = v.parse().unwrap_or(c.quality),
                 "view" => c.grid = v != "list",
                 "account" => c.account = v.parse().unwrap_or(0),
-                "scale" => c.scale = v.parse::<f32>().map_or(c.scale, |x| x.clamp(1.0, 5.0)),
+                // a step that is gone (1.5x) becomes the nearest one
+                "scale" => c.scale = v.parse::<f32>().map_or(c.scale, |x| SCALES.into_iter().min_by(|a, b| (a - x).abs().total_cmp(&(b - x).abs())).unwrap_or(2.0)),
                 "cookies" if !v.is_empty() => c.cookies = Some(PathBuf::from(v)),
                 "subscriptions" => c.by_channel = v != "feed",
                 "sponsorblock" => c.sponsorblock = v != "off",
