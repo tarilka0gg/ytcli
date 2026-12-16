@@ -25,6 +25,10 @@ use yt::{Account, Channel, Client, Feed, Page, Video};
 
 const TAB_NAMES: [&str; 5] = ["Home", "Subscriptions", "Search", "History", "Watch later"];
 const VIDEO_ID: u32 = 1;
+/// Video pictures that may be on their way to the terminal at once.
+const UNANSWERED: u8 = 2;
+/// How long to wait for the terminal's answer to a picture before sending more.
+const ANSWER_WAIT: Duration = Duration::from_millis(500);
 const THUMB_ID: u32 = 2;
 /// Channels whose videos are fetched ahead, and how many at once.
 const PREFETCH_CHANNELS: usize = 40;
@@ -157,6 +161,17 @@ struct App {
     thumb_kitty: Option<Kitty>,
     thumb_shown: bool,
     video_shown: bool,
+    /// Video pictures the terminal has not answered yet, and when the last
+    /// one went out: a slow terminal gets fewer pictures instead of a queue
+    /// of them (whose shared memory would be gone by the time it reads them).
+    video_unanswered: u8,
+    video_sent_at: Instant,
+    /// A new frame waits for the terminal.
+    picture_pending: bool,
+    /// The terminal has answered a picture: worth waiting for answers.
+    video_answers: bool,
+    /// Off for a terminal that never answers.
+    video_pacing: bool,
     /// Text (letters or "loading…") is on the video area.
     video_text: bool,
     /// The picture on screen (I420), kept for redraws.
@@ -580,6 +595,12 @@ impl App {
         match e {
             termio::Event::Key(k) => self.key(k),
             termio::Event::Mouse(m) => self.mouse(m),
+            termio::Event::Reply(id) => {
+                if id == VIDEO_ID {
+                    self.video_unanswered = self.video_unanswered.saturating_sub(1);
+                    self.video_answers = true;
+                }
+            }
         }
     }
 
@@ -1504,9 +1525,15 @@ impl App {
             let mut text = None;
             match (underlay::layer_size(&samples, layout.style, o), &mut self.video_kitty) {
                 (Some(size), Some(k)) => {
-                    let _ = k.place_with(out, size, 0, 0, lc, lr, true, |buf| {
-                        text = Some(underlay::render_samples_into(&samples, layout.style, o, buf));
-                    });
+                    if k
+                        .place_with(out, size, 0, 0, lc, lr, true, |buf| {
+                            text = Some(underlay::render_samples_into(&samples, layout.style, o, buf));
+                        })
+                        .is_ok()
+                    {
+                        self.video_unanswered = self.video_unanswered.saturating_add(1);
+                        self.video_sent_at = Instant::now();
+                    }
                     self.video_shown = true;
                 }
                 (None, Some(k)) if self.video_shown => {
@@ -1871,10 +1898,19 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
         account_name: None,
         status: None,
         cell: std::env::var("YT_CELL").ok().and_then(|v| { let (a, b) = v.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).or(caps.cell).or(size.cell).unwrap_or((8, 16)),
-        video_kitty: transfer.map(|t| Kitty::new(t, VIDEO_ID)),
+        video_kitty: transfer.map(|t| {
+            let mut k = Kitty::new(t, VIDEO_ID);
+            k.ask_replies(true);
+            k
+        }),
         thumb_kitty: transfer.map(|t| Kitty::new(t, THUMB_ID)),
         thumb_shown: false,
         video_shown: false,
+        video_unanswered: 0,
+        video_sent_at: Instant::now(),
+        picture_pending: false,
+        video_answers: false,
+        video_pacing: true,
         video_text: false,
         last_frame: None,
         refetched: (String::new(), 0),
@@ -2026,16 +2062,29 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
                         bar = true;
                     }
                 }
-                if new_frame || app.dirty || bar {
+                // at most UNANSWERED pictures on their way; a terminal that
+                // never answers is trusted again after ANSWER_WAIT
+                let waiting = app.video_pacing && app.video_unanswered >= UNANSWERED;
+                let busy = waiting && app.video_sent_at.elapsed() < ANSWER_WAIT;
+                if waiting && !busy {
+                    app.video_unanswered = 0;
+                    app.video_pacing = app.video_answers;
+                }
+                let want = new_frame || app.picture_pending;
+                app.picture_pending = want && busy;
+                let picture = want && !busy;
+                if picture || app.dirty || bar {
                     let full = app.dirty;
                     app.dirty = false;
                     out.extend_from_slice(b"\x1b[?2026h");
-                    app.draw_player(&mut out, size, full, new_frame);
+                    app.draw_player(&mut out, size, full, picture);
                     out.extend_from_slice(b"\x1b[?2026l");
                 }
                 // asked after drawing: a frame takes milliseconds to draw
                 if let Some((_, p)) = &mut app.playing {
                     wait = match p.next_frame_at() {
+                        // the answer wakes the loop; this is only the fallback
+                        _ if app.picture_pending => ANSWER_WAIT.saturating_sub(app.video_sent_at.elapsed()),
                         _ if p.paused() => Duration::from_millis(250),
                         Some(pts) => Duration::from_secs_f64((pts - p.video_clock()).clamp(0.001, 0.05)),
                         None => Duration::from_millis(10),

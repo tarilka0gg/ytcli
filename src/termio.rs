@@ -30,6 +30,15 @@ pub enum Mouse {
 pub enum Event {
     Key(Key),
     Mouse(Mouse),
+    /// The terminal's answer (OK or an error) to a picture with this id.
+    Reply(u32),
+}
+
+/// The image id of a kitty graphics reply body (`Gi=7;OK`).
+fn reply_id(body: &[u8]) -> Option<u32> {
+    let text = std::str::from_utf8(body.strip_prefix(b"G")?).ok()?;
+    let keys = text.split(';').next()?;
+    keys.split(',').find_map(|kv| kv.strip_prefix("i=")?.parse().ok())
 }
 
 /// An SGR mouse report's body (`b;x;y` and the final `M`/`m`) as an event:
@@ -274,6 +283,7 @@ fn decode(bytes: &[u8]) -> (Vec<Event>, usize) {
                     _ => None,
                 });
                 match end {
+                    Some(e) if rest[1] == b'_' => (reply_id(&rest[2..e]).map(Event::Reply), e),
                     Some(e) => (None, e),
                     None => return (keys, i),
                 }
@@ -338,7 +348,10 @@ mod tests {
     fn late_graphics_replies_are_not_keys() {
         let input = b"\x1b_Gi=31;OK\x1b\\\x1b_Gi=32;OK\x1b\\\x1b[6;27;13t\x1b[?62;4cq\x1b[C";
         let (keys, used) = decode(input);
-        assert_eq!(keys, vec![Event::Key(Key::Char('q')), Event::Key(Key::Right)]);
+        assert_eq!(
+            keys,
+            vec![Event::Reply(31), Event::Reply(32), Event::Key(Key::Char('q')), Event::Key(Key::Right)]
+        );
         assert_eq!(used, input.len());
         let (keys, used) = decode(b"j\x1b_Gi=31;O");
         assert_eq!(keys, vec![Event::Key(Key::Char('j'))]);
