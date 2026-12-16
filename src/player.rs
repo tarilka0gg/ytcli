@@ -384,6 +384,45 @@ fn open_output(cons: HeapCons<f32>, shared: Arc<Shared>, device: cpal::Device, c
     Ok(stream)
 }
 
+/// An ffmpeg error line without its `[tcp @ 0x…]` tag and without URLs
+/// (stream URLs are long and carry the IP address).
+fn error_text(line: &str) -> String {
+    let mut line = line.trim();
+    if line.starts_with('[')
+        && let Some(end) = line.find("] ")
+    {
+        line = &line[end + 2..];
+    }
+    line.split_whitespace()
+        .map(|w| if w.contains("://") { "<url>" } else { w })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// How much an ffmpeg line says about why a stream failed: the server's
+/// answer, then the network, then anything else.
+fn error_rank(line: &str) -> u8 {
+    let l = line.to_ascii_lowercase();
+    if l.contains("http error") || l.contains("server returned") {
+        4
+    } else if ["resolve hostname", "connection", "timed out", "tls", "certificate", "network is unreachable", "protocol not found"]
+        .iter()
+        .any(|k| l.contains(k))
+    {
+        3
+    } else if l.contains("error") || l.contains("failed") || l.contains("invalid") {
+        2
+    } else {
+        1
+    }
+}
+
+/// Whether ffmpeg's reason is the server saying no (and not the network).
+pub fn server_refused(why: &str) -> bool {
+    let l = why.to_ascii_lowercase();
+    l.contains("http error") || l.contains("server returned")
+}
+
 /// ffmpeg → f32 stereo → ring, for one generation.
 fn audio_decoder(stream: &Stream, at: f64, shared: Arc<Shared>, prod: Arc<Mutex<HeapProd<f32>>>, generation: u64) -> Option<Child> {
     let mut cmd = Command::new("ffmpeg");
@@ -395,9 +434,15 @@ fn audio_decoder(stream: &Stream, at: f64, shared: Arc<Shared>, prod: Arc<Mutex<
         let shared = shared.clone();
         std::thread::spawn(move || {
             use std::io::BufRead as _;
+            // ffmpeg's last line ("Input/output error") says the same for a
+            // 403, a failed DNS lookup and a dropped connection: keep the
+            // line that names the cause
+            let mut best = 0;
             for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
-                let line = line.trim();
-                if !line.is_empty() {
+                let line = error_text(&line);
+                let rank = error_rank(&line);
+                if !line.is_empty() && rank >= best {
+                    best = rank;
                     *shared.last_error.lock().unwrap_or_else(|e| e.into_inner()) = line.chars().take(300).collect();
                 }
             }
@@ -968,6 +1013,33 @@ impl Drop for Playback {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The line kept for each ffmpeg failure, fed in ffmpeg's order.
+    fn kept(lines: &[&str]) -> String {
+        let mut best = (0, String::new());
+        for l in lines {
+            let t = error_text(l);
+            if !t.is_empty() && error_rank(&t) >= best.0 {
+                best = (error_rank(&t), t);
+            }
+        }
+        best.1
+    }
+
+    #[test]
+    fn ffmpeg_reason_names_the_cause() {
+        let tail = ["[in#0 @ 0x5] Error opening input: Input/output error", "Error opening input file https://rr1.googlevideo.com/videoplayback?ip=1.2.3.4.", "Error opening input files: Input/output error"];
+        let with = |first: &str| kept(&[&[first][..], &tail[..]].concat());
+        assert_eq!(with("[https @ 0x55d] HTTP error 403 Forbidden"), "HTTP error 403 Forbidden");
+        assert!(server_refused(&with("[https @ 0x55d] HTTP error 403 Forbidden")));
+        let dns = with("[tcp @ 0x56] Failed to resolve hostname rr1.googlevideo.com: Name or service not known");
+        assert_eq!(dns, "Failed to resolve hostname rr1.googlevideo.com: Name or service not known");
+        assert!(!server_refused(&dns));
+        assert_eq!(with("[tls @ 0x55] An unexpected TLS packet was received."), "An unexpected TLS packet was received.");
+        assert_eq!(kept(&["Error opening input files: Connection refused"]), "Error opening input files: Connection refused");
+        // URLs never reach the log
+        assert_eq!(kept(&tail[1..2]), "Error opening input file <url>");
+    }
 
     #[test]
     fn yt_dlp_versions_are_dates() {

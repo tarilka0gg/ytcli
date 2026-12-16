@@ -1996,7 +1996,14 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
                 app.play_with(video, at, tries >= 3);
             } else {
                 app.view = View::List;
-                let what = format!("YouTube refused this stream 4 times in a row{}", if why.is_empty() { String::new() } else { format!(" (ffmpeg: {why})") });
+                // only an HTTP answer is YouTube refusing; a lookup, TLS or
+                // connection failure is the network between here and it
+                let head = if why.is_empty() || player::server_refused(&why) {
+                    "YouTube refused this stream 4 times in a row"
+                } else {
+                    "Could not download this stream 4 times in a row"
+                };
+                let what = format!("{head}{}", if why.is_empty() { String::new() } else { format!(" (ffmpeg: {why})") });
                 let logged = log_error(&video.id, &what);
                 app.say(if logged { format!("{what}  (all of it: ~/.cache/ytcli/errors.log)") } else { what });
             }
