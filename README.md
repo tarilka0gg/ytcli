@@ -125,7 +125,9 @@ the terminal graphics detection and `YT_AUDIO_PERIOD` the audio period
 When a video does not play, the status line says why, and `~/.cache/ytcli/errors.log` keeps every reason in full: what YouTube answered `yt`, what `yt-dlp` said, and ffmpeg's error when a stream was refused.
 
 - **`yt-dlp: not installed`**: install it; `yt` needs it when YouTube refuses its own request.
+- **No `errors.log`**: it is written by `yt` versions from 16 December 2026 on, at the first video that fails; pull and reinstall an older build.
 - **`The page needs to be reloaded`** and other `yt-dlp` errors: update `yt-dlp` (`yt-dlp -U`, or `pip install -U yt-dlp`).
+- **`Requested format is not available`**: `yt-dlp` got no video formats. Update it, and install [deno](https://deno.com): a current `yt-dlp` needs a JavaScript runtime for YouTube. Age-restricted videos also need you signed in.
 - **`YouTube refused this stream 4 times in a row`**: YouTube gave links but refused to send the video, which usually depends on the network: VPNs and some regions get this. Try without the VPN or with another exit, and update `yt-dlp`.
 
 When reporting a problem, include the lines from `errors.log`, plus `yt-dlp --version` and `ffmpeg -version | head -1`.

@@ -101,6 +101,11 @@ pub fn resolve(id: &str, quality: u32, cookies: Option<&Path>, js: bool) -> Resu
             && days > OLD_YTDLP_DAYS
         {
             line.push_str(&format!(" (yt-dlp {version} is {days} days old: update it with `yt-dlp -U` or `pip install -U yt-dlp`)"));
+        } else if (line.contains("Requested format is not available") || line.contains("Only images are available"))
+            && !has_js_runtime()
+        {
+            // a current yt-dlp gets no video formats without one
+            line.push_str(" (yt-dlp needs a JavaScript runtime for YouTube: install deno)");
         }
         return Err(line);
     }
@@ -110,6 +115,12 @@ pub fn resolve(id: &str, quality: u32, cookies: Option<&Path>, js: bool) -> Resu
 
 /// Older than this, a failing yt-dlp is told to update.
 const OLD_YTDLP_DAYS: i64 = 90;
+
+/// Whether a JavaScript runtime yt-dlp can use (deno, node, bun, quickjs) is on PATH.
+fn has_js_runtime() -> bool {
+    let Some(path) = std::env::var_os("PATH") else { return false };
+    std::env::split_paths(&path).any(|dir| ["deno", "node", "bun", "qjs"].iter().any(|n| dir.join(n).is_file()))
+}
 
 /// The installed yt-dlp's version (a date) and its age in days; asked once.
 fn ytdlp_age() -> Option<(String, i64)> {
