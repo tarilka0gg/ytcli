@@ -11,7 +11,7 @@ name = "yt"
 path = "src/main.rs"
 
 [dependencies]
-underlay = { git = "https://github.com/tarilka0gg/underlay", rev = "876fd08e5ece835433f25d07321ae4329de505b5", default-features = false }
+underlay = { git = "https://github.com/tarilka0gg/underlay", rev = "275f1d226cd49e9d9859c5e1f396521f835437a6", default-features = false }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 ureq = { version = "3.5.2", default-features = false, features = ["rustls", "gzip"] }
 serde_json = "1.0.145"
