@@ -40,7 +40,7 @@ impl AtEnd {
     }
 }
 /// How much finer than the terminal grid the mini ASCII is drawn.
-pub const SCALES: [f32; 4] = [1.0, 1.5, 2.0, 3.0];
+pub const SCALES: [f32; 5] = [1.0, 1.5, 2.0, 3.0, 5.0];
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -59,6 +59,8 @@ pub struct Config {
     /// Subscriptions as channels (left) and the chosen one's videos (right),
     /// else all their videos in one feed.
     pub by_channel: bool,
+    /// Skip SponsorBlock segments (sponsor reads, self-promotion, subscribe reminders).
+    pub sponsorblock: bool,
 }
 
 impl Default for Config {
@@ -73,6 +75,7 @@ impl Default for Config {
             grid: true,
             cookies: None,
             by_channel: true,
+            sponsorblock: true,
         }
     }
 }
@@ -108,9 +111,10 @@ impl Config {
                 "quality" => c.quality = v.parse().unwrap_or(c.quality),
                 "view" => c.grid = v != "list",
                 "account" => c.account = v.parse().unwrap_or(0),
-                "scale" => c.scale = v.parse::<f32>().map_or(c.scale, |x| x.clamp(1.0, 4.0)),
+                "scale" => c.scale = v.parse::<f32>().map_or(c.scale, |x| x.clamp(1.0, 5.0)),
                 "cookies" if !v.is_empty() => c.cookies = Some(PathBuf::from(v)),
                 "subscriptions" => c.by_channel = v != "feed",
+                "sponsorblock" => c.sponsorblock = v != "off",
                 _ => {}
             }
         }
@@ -121,7 +125,7 @@ impl Config {
         let dir = dir();
         let _ = std::fs::create_dir_all(&dir);
         let text = format!(
-            "# ytcli settings\nvolume = {:.2}\nstyle = {}\n# when a video finishes: next, repeat or stop\nat_end = {}\nquality = {}\n# mini ASCII this many times finer than the terminal grid\nscale = {}\n# Google account of the browser login (a in the list picks one)\naccount = {}\n# grid or list\nview = {}\n# browser profile folder or cookies.txt (empty: found automatically)\ncookies = {}\n# subscriptions tab: channels or feed (c switches)\nsubscriptions = {}\n",
+            "# ytcli settings\nvolume = {:.2}\nstyle = {}\n# when a video finishes: next, repeat or stop\nat_end = {}\nquality = {}\n# mini ASCII this many times finer than the terminal grid\nscale = {}\n# Google account of the browser login (a in the list picks one)\naccount = {}\n# grid or list\nview = {}\n# browser profile folder or cookies.txt (empty: found automatically)\ncookies = {}\n# subscriptions tab: channels or feed (c switches)\nsubscriptions = {}\n# skip sponsor reads, self-promotion and subscribe reminders: on or off (s switches)\nsponsorblock = {}\n",
             self.volume,
             self.style.name(),
             self.at_end.name(),
@@ -131,6 +135,7 @@ impl Config {
             if self.grid { "grid" } else { "list" },
             self.cookies.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
             if self.by_channel { "channels" } else { "feed" },
+            if self.sponsorblock { "on" } else { "off" },
         );
         let _ = std::fs::write(dir.join("config"), text);
     }

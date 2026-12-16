@@ -3,6 +3,7 @@
 mod config;
 mod cookies;
 mod player;
+mod sponsor;
 mod streams;
 mod termio;
 mod thumbs;
@@ -56,6 +57,8 @@ enum Msg {
         at: f64,
         result: Result<Box<Stream>, String>,
     },
+    /// SponsorBlock's segments of a video.
+    Segments(String, Vec<sponsor::Segment>),
 }
 
 struct Tab {
@@ -181,6 +184,8 @@ struct App {
     /// Streams resolved lately (video id, quality, stream), newest last:
     /// playing one again needs no yt-dlp while its URLs are good.
     streams: Vec<(String, u32, player::Stream)>,
+    /// SponsorBlock segments of the playing video (by id).
+    segments: (String, Vec<sponsor::Segment>),
     /// Tab the playing video was started from, for "next" at its end.
     from_tab: Option<usize>,
     cookie_file: Option<PathBuf>,
@@ -523,6 +528,11 @@ impl App {
                     }
                 }
             }
+            Msg::Segments(id, list) => {
+                if self.playing.as_ref().is_some_and(|(v, _)| v.id == id) || self.resolving.as_ref().is_some_and(|(r, _)| *r == id) {
+                    self.segments = (id, list);
+                }
+            }
             Msg::Resolved { mut video, at, result } => {
                 if self.resolving.as_ref().map(|(id, _)| id) != Some(&video.id) {
                     return;
@@ -541,6 +551,9 @@ impl App {
                         if video.title.is_empty() || video.title == video.id {
                             video.title = stream.title.clone();
                             video.channel = stream.channel.clone();
+                        }
+                        if self.segments.0 != video.id {
+                            self.fetch_segments(&video.id);
                         }
                         match Playback::start(*stream, at, self.config.volume, true) {
                             Ok(p) => {
@@ -719,6 +732,10 @@ impl App {
             Key::Char('o') => open_in_browser(&video.url()),
             Key::Char('e') => self.cycle_at_end(),
             Key::Char('z') => self.next_scale(),
+            Key::Char('s') => {
+                self.config.sponsorblock = !self.config.sponsorblock;
+                self.say(if self.config.sponsorblock { "SponsorBlock on: skips sponsor reads, self-promotion, subscribe reminders" } else { "SponsorBlock off" });
+            }
             Key::Esc | Key::Char('b' | '\u{7f}') => self.show_list(),
             Key::Char('q' | 'x') => {
                 self.playing = None;
@@ -915,6 +932,38 @@ impl App {
     }
 
     /// `l`: play the video again and again, or back to what it was.
+    /// Ask SponsorBlock for `id`'s segments; an answer comes as Msg::Segments.
+    fn fetch_segments(&mut self, id: &str) {
+        self.segments = (id.to_string(), Vec::new());
+        let (tx, id) = (self.tx.clone(), id.to_string());
+        std::thread::spawn(move || {
+            // no answer (offline, server down) only means nothing is skipped
+            if let Ok(list) = sponsor::fetch(&id)
+                && !list.is_empty()
+            {
+                let _ = tx.send(Msg::Segments(id, list));
+                termio::wake();
+            }
+        });
+    }
+
+    /// Jump over a SponsorBlock segment the clock is in.
+    fn skip_segment(&mut self) {
+        if !self.config.sponsorblock {
+            return;
+        }
+        let Some((video, p)) = self.playing.as_mut() else { return };
+        if self.segments.0 != video.id || p.paused() {
+            return;
+        }
+        let clock = p.clock();
+        let Some(seg) = sponsor::due(&mut self.segments.1, clock) else { return };
+        seg.done = true;
+        let (end, what) = (seg.end, format!("skipped {} ({:.0} s)", sponsor::label(&seg.category), seg.end - clock));
+        p.seek(end);
+        self.say(what);
+    }
+
     fn toggle_loop(&mut self) {
         if self.config.at_end == config::AtEnd::Repeat {
             self.config.at_end = self.loop_from.take().unwrap_or(config::AtEnd::Next);
@@ -1606,7 +1655,7 @@ impl App {
         // keys, most wanted first: as many as fit are shown
         let quality = format!("{}p", p.stream.height);
         let scale = format!("{}x", self.config.scale);
-        let hints: [(&str, &str); 13] = [
+        let hints: [(&str, &str); 14] = [
             ("space", "pause"),
             ("←→", "5s"),
             ("↑↓", "1m"),
@@ -1619,6 +1668,7 @@ impl App {
             ("z", &scale),
             ("g", self.config.style.name()),
             ("e", "at end"),
+            ("s", if self.config.sponsorblock { "sponsorblock" } else { "sponsorblock off" }),
             ("q", "stop"),
         ];
         // one column spare: a character in the last cell can scroll the screen
@@ -1915,6 +1965,7 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
         last_frame: None,
         refetched: (String::new(), 0),
         streams: Vec::new(),
+        segments: (String::new(), Vec::new()),
         from_tab: None,
         cookie_file,
         muted_from: None,
@@ -1967,6 +2018,7 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
             app.channel_tab();
             app.dirty = true;
         }
+        app.skip_segment();
         let tick = app.playing.as_mut().map_or(player::Tick::Playing, |(_, p)| p.tick());
         // refusals count only in a row: sound from the new URLs clears them
         if app.refetched.1 > 0

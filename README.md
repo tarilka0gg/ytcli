@@ -29,7 +29,7 @@ The command is `yt`.
 - **Fast to browse.** Thumbnails load in parallel as soon as a page arrives, the next channels and History are fetched ahead in the background, and each picture is sent to the terminal once. They stay cached in `~/.cache/ytcli/thumbs` for two weeks. Recent searches come back with `/` and `↑`.
 - **Starts quickly.** Stream URLs come from one request to YouTube's player API (~0.3 s); `yt-dlp` is used only for what that API doesn't give (live streams, videos that need a sign-in). If YouTube refuses or stalls a stream, `yt` gets a new one and carries on from the same spot.
 - **Light video.** ffmpeg decodes straight to the size drawn, and the picture goes to the terminal through shared memory. Above 1080p, decoding moves to the GPU (VA-API on the integrated GPU first, then NVDEC). `g` switches between three drawing styles (over-mini, edge-mini, mini).
-- **Sound in the background.** Leave the video with `Esc` and it keeps playing as audio while you browse; `w` brings the picture back. When a video ends, the next one in the list plays, it repeats, or it stops (`e`); `l` loops the current video.
+- **Sound in the background.** Leave the video with `Esc` and it keeps playing as audio while you browse; `w` brings the picture back. When a video ends, the next one in the list plays, it repeats, or it stops (`e`); `l` loops the current video. Sponsor reads, self-promotion and "like and subscribe" parts are skipped with [SponsorBlock](https://sponsor.ajay.app) (`s` switches it off); the lookup sends only a 4-digit hash prefix, never the video id.
 - **Mouse.** Click tabs, tiles and channels, scroll with the wheel, click the timeline to jump.
 
 ## Build and install
@@ -108,7 +108,8 @@ pipx upgrade yt-dlp    # or yt-dlp -U for the standalone file
 | `+`/`-`, `m` | volume, mute |
 | `g`/`G` | style: over-mini / edge-mini / mini |
 | `e` | when it finishes: play the next video of the list / repeat / stop |
-| `z` | ASCII size: 1x / 1.5x / 2x / 3x finer than the terminal grid |
+| `z` | ASCII size: 1x / 1.5x / 2x / 3x / 5x finer than the terminal grid |
+| `s` | SponsorBlock on/off: skips sponsor reads, self-promotion and subscribe reminders (on by default) |
 | `r` | quality: up to 360p … 4320p |
 | `esc` | back to the list, sound keeps playing |
 | `q` | stop |
