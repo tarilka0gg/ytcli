@@ -89,17 +89,58 @@ pub fn resolve(id: &str, quality: u32, cookies: Option<&Path>, js: bool) -> Resu
         })?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        let line = err
+        let mut line = err
             .lines()
             .rev()
-            .find(|l| l.starts_with("ERROR"))
+            .find(|l| l.starts_with("ERROR") || l.contains("error: "))
             .unwrap_or("yt-dlp failed")
             .trim_start_matches("ERROR: ")
             .to_string();
+        // an old yt-dlp is the usual cause: YouTube changes faster
+        if let Some((version, days)) = ytdlp_age()
+            && days > OLD_YTDLP_DAYS
+        {
+            line.push_str(&format!(" (yt-dlp {version} is {days} days old: update it with `yt-dlp -U` or `pip install -U yt-dlp`)"));
+        }
         return Err(line);
     }
     let v: Value = serde_json::from_slice(&out.stdout).map_err(|_| "yt-dlp sent bad JSON")?;
     parse_stream(&v)
+}
+
+/// Older than this, a failing yt-dlp is told to update.
+const OLD_YTDLP_DAYS: i64 = 90;
+
+/// The installed yt-dlp's version (a date) and its age in days; asked once.
+fn ytdlp_age() -> Option<(String, i64)> {
+    static AGE: std::sync::OnceLock<Option<(String, i64)>> = std::sync::OnceLock::new();
+    AGE.get_or_init(|| {
+        let out = Command::new("yt-dlp").arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+        let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let released = days_from_version(&version)?;
+        let today = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64 / 86_400;
+        Some((version, today - released))
+    })
+    .clone()
+}
+
+/// "2025.04.30" (or "2025.04.30.123456") → days since 1970-01-01.
+fn days_from_version(version: &str) -> Option<i64> {
+    let mut parts = version.split('.');
+    let y: i64 = parts.next()?.parse().ok()?;
+    let m: i64 = parts.next()?.parse().ok()?;
+    let d: i64 = parts.next()?.parse().ok()?;
+    if !(2000..3000).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    // days from civil (Howard Hinnant)
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
 }
 
 fn parse_stream(v: &Value) -> Result<Stream, String> {
@@ -916,6 +957,14 @@ impl Drop for Playback {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn yt_dlp_versions_are_dates() {
+        assert_eq!(days_from_version("2000.03.01"), Some(11_017));
+        assert_eq!(days_from_version("2025.04.30"), Some(20_208));
+        assert_eq!(days_from_version("2026.10.26.233547"), Some(20_752));
+        assert_eq!(days_from_version("nightly"), None);
+    }
 
     #[test]
     fn picks_separate_video_and_audio() {
