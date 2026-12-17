@@ -181,6 +181,10 @@ struct App {
     video_text: bool,
     /// The picture on screen (I420), kept for redraws.
     last_frame: Option<player::Frame>,
+    /// The player's bottom line as last written: written again only when it
+    /// changes (each write makes the terminal redraw the row). None after
+    /// the screen was cleared.
+    bar_line: Option<String>,
     /// Video id and how often its URLs were fetched again after a refusal.
     refetched: (String, u32),
     /// Streams resolved lately (video id, quality, stream), newest last:
@@ -1563,6 +1567,7 @@ impl App {
         if full {
             self.forget_tiles(out);
             out.extend_from_slice(b"\x1b[0m\x1b[2J");
+            self.bar_line = None;
         }
         if !picture && !full {
         } else if let Some(img) = &self.last_frame {
@@ -1576,6 +1581,7 @@ impl App {
                     t.forget(out);
                 }
                 out.extend_from_slice(b"\x1b[0m\x1b[2J");
+                self.bar_line = None;
             }
             self.video_text = !fine;
             // premultiplied BGRA when the terminal takes it (st-fast)
@@ -1587,8 +1593,10 @@ impl App {
             match (underlay::layer_size(&samples, layout.style, o), &mut self.video_kitty) {
                 (Some(size), Some(k)) => {
                     if k
-                        .place_with(out, size, 0, 0, lc, lr, true, |buf| {
-                            text = Some(underlay::render_samples_into(&samples, layout.style, o, buf));
+                        // into one of a few buffers made once: it holds an old
+                        // picture, which the drawing replaces whole
+                        .place_over(out, size, 0, 0, lc, lr, true, |buf| {
+                            text = Some(underlay::render_samples_over(&samples, layout.style, o, buf));
                         })
                         .is_ok()
                     {
@@ -1616,7 +1624,10 @@ impl App {
             let _ = write!(out, "\x1b[{};{}H{DIM}{msg}\x1b[0m", area_rows / 2 + 1, (cols as usize).saturating_sub(msg.len()) / 2 + 1);
         }
         let line = self.player_bar(usize::from(cols));
-        let _ = write!(out, "\x1b[{rows};1H\x1b[0m{line}\x1b[0m\x1b[K");
+        if self.bar_line.as_deref() != Some(line.as_str()) {
+            let _ = write!(out, "\x1b[{rows};1H\x1b[0m{line}\x1b[0m\x1b[K");
+            self.bar_line = Some(line);
+        }
         let (_, from, width) = self.timeline.get();
         self.timeline.set((rows.saturating_sub(1), from, width));
         self.hits.clear();
@@ -1997,6 +2008,7 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
         video_pacing: true,
         video_text: false,
         last_frame: None,
+        bar_line: None,
         refetched: (String::new(), 0),
         streams: Vec::new(),
         segments: (String::new(), Vec::new()),
@@ -2143,11 +2155,19 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
                     }
                     let (due, _) = p.due_frame();
                     if let Some(f) = due {
-                        if let Some(old) = app.last_frame.take() {
-                            p.recycle(old.data);
+                        // the same picture as the one shown (a still scene, a
+                        // slide): nothing to draw or send. Compared as bytes,
+                        // which stops at the first difference in moving video.
+                        let same = app.last_frame.as_ref().is_some_and(|l| l.size == f.size && l.data == f.data);
+                        if same {
+                            p.recycle(f.data);
+                        } else {
+                            if let Some(old) = app.last_frame.take() {
+                                p.recycle(old.data);
+                            }
+                            app.last_frame = Some(f);
+                            new_frame = true;
                         }
-                        app.last_frame = Some(f);
-                        new_frame = true;
                     }
                     let second = p.clock() as u64;
                     if second != last_second {
