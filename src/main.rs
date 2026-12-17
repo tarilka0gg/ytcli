@@ -1578,7 +1578,9 @@ impl App {
                 out.extend_from_slice(b"\x1b[0m\x1b[2J");
             }
             self.video_text = !fine;
-            let o = &layout.opts;
+            // premultiplied BGRA when the terminal takes it (st-fast)
+            let opts = underlay::Options { premultiplied: self.video_kitty.as_ref().is_some_and(|k| k.premultiplied), ..layout.opts };
+            let o = &opts;
             let (lc, lr) = if fine { (cols, area_rows) } else { (o.cols, o.layer_rows.unwrap_or(o.rows).min(o.rows)) };
             // the layer is drawn straight into the memory the terminal reads
             let mut text = None;
@@ -1981,6 +1983,8 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
         video_kitty: transfer.map(|t| {
             let mut k = Kitty::new(t, VIDEO_ID);
             k.ask_replies(true);
+            // YT_PREMULTIPLIED=0 sends RGBA even to a terminal that takes more
+            k.premultiplied = caps.premultiplied && t == underlay::kitty::Transfer::Shared && std::env::var("YT_PREMULTIPLIED").as_deref() != Ok("0");
             k
         }),
         thumb_kitty: transfer.map(|t| Kitty::new(t, THUMB_ID)),

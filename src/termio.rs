@@ -65,6 +65,9 @@ fn mouse(params: &[u8], fin: u8) -> Option<Mouse> {
 pub struct Graphics {
     pub transfer: Option<Transfer>,
     pub cell: Option<(u16, u16)>,
+    /// Takes layers as premultiplied BGRA (underlay::kitty::PREMULTIPLIED,
+    /// st-fast): it hands them to X without converting them.
+    pub premultiplied: bool,
 }
 
 fn wait_input(timeout: Duration) -> bool {
@@ -150,6 +153,8 @@ pub fn probe() -> Graphics {
             base64::engine::general_purpose::STANDARD.encode(&name)
         );
     }
+    // a format only st-fast knows; others answer with an error, or nothing
+    let _ = write!(query, "\x1b_Gi=33,s=1,v=1,a=q,t=d,f={};AAAAAA==\x1b\\", underlay::kitty::PREMULTIPLIED);
     query.extend_from_slice(b"\x1b[16t\x1b[c");
     let mut replies = Vec::new();
     let mut out = io::stdout().lock();
@@ -229,7 +234,8 @@ fn parse(r: &[u8]) -> Graphics {
             }
         }
     }
-    Graphics { transfer, cell }
+    let premultiplied = shm && find(r, b"_Gi=33;OK");
+    Graphics { transfer, cell, premultiplied }
 }
 
 /// Key reader that never turns terminal replies into keys.
@@ -389,5 +395,10 @@ mod tests {
         assert!(da1_seen(b"xx\x1b[?62;4c"));
         assert!(!da1_seen(b"\x1b[?62;4"));
         assert_eq!(parse(b"\x1b[?1;2c").transfer, None);
+        assert!(!g.premultiplied);
+        let st = parse(b"\x1b_Gi=31;OK\x1b\\\x1b_Gi=32;OK\x1b\\\x1b_Gi=33;OK\x1b\\\x1b[?62;c");
+        assert!(st.premultiplied);
+        // only with shared memory: that is the path that converts nothing
+        assert!(!parse(b"\x1b_Gi=31;OK\x1b\\\x1b_Gi=33;OK\x1b\\").premultiplied);
     }
 }
