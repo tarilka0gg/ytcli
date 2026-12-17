@@ -581,17 +581,20 @@ fn igpu_node() -> Option<&'static str> {
     .as_deref()
 }
 
-/// The hardware decoder for this stream, if any. Used only above 1080p, where
-/// software decoding cannot keep 60 fps next to the drawing; below it the CPU
-/// is cheap enough. The iGPU comes first: it needs no discrete GPU (which may
-/// be off, asleep or full). YT_HWDEC: 0 off, 1 at every size, vaapi or nvdec
-/// to use only that one (at every size).
+/// The hardware decoder for this stream, if any. The iGPU (VA-API) from
+/// 1080p: decoding and shrinking there cost a ThinkPad T480 5.7 W where
+/// software took 8.3 W (1080p60, same 43 fps). A discrete GPU (NVDEC) only
+/// above 1080p, where software cannot keep 60 fps: waking it costs more than
+/// it saves below that. YT_HWDEC: 0 off, 1 at every size, vaapi or nvdec to
+/// use only that one (at every size).
 fn hw_decoder(stream: &Stream) -> Option<Hw> {
     let force = std::env::var("YT_HWDEC").ok();
     let force = force.as_deref();
-    if force == Some("0") || force.is_none() && stream.height <= 1088 {
+    if force == Some("0") || force.is_none() && stream.height <= 720 {
         return None;
     }
+    // between 720p and 1080p only the iGPU is worth it
+    let igpu_only = force.is_none() && stream.height <= 1088;
     let c = stream.vcodec.as_str();
     let codec = match () {
         _ if c.starts_with("av01") => "av1",
@@ -606,7 +609,7 @@ fn hw_decoder(stream: &Stream) -> Option<Hw> {
     {
         return Some(Hw::Vaapi(node));
     }
-    if force != Some("vaapi") && !NVDEC_BROKEN.load(Ordering::Relaxed) && fast_enough(&NVDEC_SLOW_AT)
+    if force != Some("vaapi") && !igpu_only && !NVDEC_BROKEN.load(Ordering::Relaxed) && fast_enough(&NVDEC_SLOW_AT)
         && Path::new("/dev/nvidia0").exists()
     {
         return Some(Hw::Nvdec(match codec {
