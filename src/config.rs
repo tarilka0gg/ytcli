@@ -61,6 +61,8 @@ pub struct Config {
     pub by_channel: bool,
     /// Skip SponsorBlock segments (sponsor reads, self-promotion, subscribe reminders).
     pub sponsorblock: bool,
+    /// Frames per second drawn at most while on battery (0: no limit).
+    pub battery_fps: u32,
 }
 
 impl Default for Config {
@@ -76,6 +78,7 @@ impl Default for Config {
             cookies: None,
             by_channel: true,
             sponsorblock: true,
+            battery_fps: 30,
         }
     }
 }
@@ -116,6 +119,7 @@ impl Config {
                 "cookies" if !v.is_empty() => c.cookies = Some(PathBuf::from(v)),
                 "subscriptions" => c.by_channel = v != "feed",
                 "sponsorblock" => c.sponsorblock = v != "off",
+                "battery_fps" => c.battery_fps = v.parse().unwrap_or(c.battery_fps),
                 _ => {}
             }
         }
@@ -126,7 +130,7 @@ impl Config {
         let dir = dir();
         let _ = std::fs::create_dir_all(&dir);
         let text = format!(
-            "# ytcli settings\nvolume = {:.2}\nstyle = {}\n# when a video finishes: next, repeat or stop\nat_end = {}\nquality = {}\n# mini ASCII this many times finer than the terminal grid\nscale = {}\n# Google account of the browser login (a in the list picks one)\naccount = {}\n# grid or list\nview = {}\n# browser profile folder or cookies.txt (empty: found automatically)\ncookies = {}\n# subscriptions tab: channels or feed (c switches)\nsubscriptions = {}\n# skip sponsor reads, self-promotion and subscribe reminders: on or off (s switches)\nsponsorblock = {}\n",
+            "# ytcli settings\nvolume = {:.2}\nstyle = {}\n# when a video finishes: next, repeat or stop\nat_end = {}\nquality = {}\n# mini ASCII this many times finer than the terminal grid\nscale = {}\n# Google account of the browser login (a in the list picks one)\naccount = {}\n# grid or list\nview = {}\n# browser profile folder or cookies.txt (empty: found automatically)\ncookies = {}\n# subscriptions tab: channels or feed (c switches)\nsubscriptions = {}\n# skip sponsor reads, self-promotion and subscribe reminders: on or off (s switches)\nsponsorblock = {}\n# on battery draw at most this many frames a second (0: no limit); 60 fps video costs about 3x the power\nbattery_fps = {}\n",
             self.volume,
             self.style.name(),
             self.at_end.name(),
@@ -137,6 +141,7 @@ impl Config {
             self.cookies.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
             if self.by_channel { "channels" } else { "feed" },
             if self.sponsorblock { "on" } else { "off" },
+            self.battery_fps,
         );
         let _ = std::fs::write(dir.join("config"), text);
     }

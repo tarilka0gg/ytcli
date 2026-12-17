@@ -532,6 +532,8 @@ struct VideoFeed {
     /// Decoding on a GPU.
     hw: Option<Hw>,
     started: Instant,
+    /// Frames per second this decoder was asked for.
+    fps: f64,
 }
 
 /// What [`Playback::tick`] found.
@@ -541,6 +543,34 @@ pub enum Tick {
     Ended,
     /// The server refuses the stream URLs: resolve the video again.
     Refused,
+}
+
+/// Frames per second drawn at most on battery, from the `battery_fps`
+/// setting (0: no limit). At 4x full screen on a ThinkPad T480, 60 fps video
+/// took 6.2-7 W of CPU package and 30 fps 1.9-2.1 W.
+pub static BATTERY_FPS: AtomicU32 = AtomicU32::new(30);
+
+/// Running on battery: a mains supply exists and is unplugged.
+fn on_battery() -> bool {
+    let Ok(dir) = std::fs::read_dir("/sys/class/power_supply") else { return false };
+    let mut mains = false;
+    for entry in dir.flatten() {
+        let p = entry.path();
+        if std::fs::read_to_string(p.join("type")).is_ok_and(|t| t.trim() == "Mains") {
+            mains = true;
+            if std::fs::read_to_string(p.join("online")).is_ok_and(|o| o.trim() == "1") {
+                return false;
+            }
+        }
+    }
+    mains
+}
+
+/// Frames per second asked of the decoder: the stream's, or the battery
+/// limit when unplugged.
+fn out_fps(stream: &Stream) -> f64 {
+    let cap = BATTERY_FPS.load(Ordering::Relaxed);
+    if cap > 0 && f64::from(cap) < stream.fps - 0.5 && on_battery() { f64::from(cap) } else { stream.fps }
 }
 
 /// Set once a hardware decoder failed to give a picture: skipped from then on.
@@ -636,13 +666,16 @@ fn video_decoder(stream: &Stream, at: f64, size: (u32, u32)) -> Option<VideoFeed
         None => cmd.args(["-threads", if big { "0" } else if stream.height > 720 { "2" } else { "1" }]),
     };
     ffmpeg_input(&mut cmd, url, at, stream.live, stream.user_agent.as_deref());
-    let fps = format!("{:.3}", stream.fps);
+    let rate = out_fps(stream);
+    let fps = format!("{rate:.3}");
     // Scaling 4K/8K down is the slow step once decoding is fast: give it threads.
     // Output-side threads otherwise: without `-threads 1` ffmpeg starts ~30
     // threads and keeps 200 MB.
     // I420 out of a ≤1080p source is a cheap scale: one thread
     let scalers = if big && !matches!(hw, Some(Hw::Vaapi(_))) { "8" } else { "1" };
-    let filter = match hw {
+    // fewer frames first: on the GPU this drops them before they are copied back
+    let limit = if rate < stream.fps { format!("fps={fps},") } else { String::new() };
+    let filter = limit + &match hw {
         // NV12 on the GPU needs even sizes: scale there to the even size above,
         // download, cut the odd column/row off on the CPU
         Some(Hw::Vaapi(_)) => format!("scale_vaapi=w={}:h={}:format=nv12,hwdownload,format=nv12,crop={w}:{h}:0:0:exact=1", w + w % 2, h + h % 2),
@@ -662,7 +695,7 @@ fn video_decoder(stream: &Stream, at: f64, size: (u32, u32)) -> Option<VideoFeed
     let count = Arc::new(AtomicU64::new(0));
     let count_writer = Arc::clone(&count);
     let start = if stream.live { 0.0 } else { at };
-    let step = 1.0 / stream.fps;
+    let step = 1.0 / rate;
     std::thread::spawn(move || {
         let size = i420_len(w, h);
         for n in 0u64.. {
@@ -680,7 +713,7 @@ fn video_decoder(stream: &Stream, at: f64, size: (u32, u32)) -> Option<VideoFeed
         }
         done_writer.store(true, Ordering::Release);
     });
-    Some(VideoFeed { child, frames, pool, pending: VecDeque::new(), done, got, count, window: None, hw, started: Instant::now() })
+    Some(VideoFeed { child, frames, pool, pending: VecDeque::new(), done, got, count, window: None, hw, started: Instant::now(), fps: rate })
 }
 
 impl Drop for VideoFeed {
@@ -977,7 +1010,7 @@ impl Playback {
                 Some((t0, n0)) if t0.elapsed() >= Duration::from_secs(3) => {
                     let rate = (n - n0) as f64 / t0.elapsed().as_secs_f64();
                     v.window = Some((Instant::now(), n));
-                    if rate < self.stream.fps * 0.85 {
+                    if rate < v.fps * 0.85 {
                         let slow_at = match hw {
                             Hw::Vaapi(_) => &VAAPI_SLOW_AT,
                             Hw::Nvdec(_) => &NVDEC_SLOW_AT,

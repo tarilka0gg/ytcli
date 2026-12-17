@@ -1876,6 +1876,7 @@ fn main() {
         libc::mallopt(libc::M_MMAP_THRESHOLD, 256 * 1024);
     }
     let mut config = Config::load();
+    player::BATTERY_FPS.store(config.battery_fps, std::sync::atomic::Ordering::Relaxed);
     let mut words = Vec::new();
     let mut no_login = false;
     let mut args = std::env::args().skip(1);
