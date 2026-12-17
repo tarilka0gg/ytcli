@@ -157,6 +157,8 @@ struct App {
     /// Account picker: None closed, Some(empty) loading.
     accounts: Option<Vec<Account>>,
     account_sel: usize,
+    /// The account list came back empty: YouTube refused the login.
+    accounts_refused: bool,
     account_name: Option<String>,
     status: Option<(String, Instant)>,
     cell: (u16, u16),
@@ -407,7 +409,7 @@ impl App {
     /// or player API answer (after YouTube refused one).
     fn play_with(&mut self, video: Video, at: f64, full: bool) {
         self.resolving = Some((video.id.clone(), video.title.clone()));
-        let (tx, quality) = (self.tx.clone(), self.config.quality);
+        let (tx, quality) = (self.tx.clone(), self.stream_quality());
         // resolved before and good for 10 more minutes at least: no yt-dlp
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         self.streams.retain(|(_, _, s)| s.expires().is_some_and(|e| e > now + 600));
@@ -520,8 +522,9 @@ impl App {
                 }
                 if self.accounts.is_some() {
                     if list.is_empty() {
-                        self.accounts = None;
-                        self.say("no accounts found in the browser login");
+                        // keep the menu open and say why: closing at once
+                        // looked like a flicker
+                        self.accounts_refused = true;
                     } else {
                         self.account_sel = list.iter().position(|a| a.slot == self.client.account()).unwrap_or(0);
                         self.accounts = Some(list);
@@ -541,7 +544,7 @@ impl App {
                 match result {
                     Ok(stream) => {
                         self.playing = None;
-                        let quality = self.config.quality;
+                        let quality = self.stream_quality();
                         if stream.expires().is_some() && !self.streams.iter().any(|(id, q, _)| *id == video.id && *q == quality) {
                             self.streams.push((video.id.clone(), quality, (*stream).clone()));
                             if self.streams.len() > 8 {
@@ -881,6 +884,7 @@ impl App {
             return;
         }
         self.accounts = Some(Vec::new());
+        self.accounts_refused = false;
         self.fetch_accounts();
     }
 
@@ -1514,14 +1518,20 @@ impl App {
         }
         if let Some(list) = &self.accounts {
             let w = 50.min(cols.saturating_sub(4));
-            let h = list.len().max(1) + 4;
+            let refused = list.is_empty() && self.accounts_refused;
+            let h = if refused { 7 } else { list.len().max(1) + 4 };
             let (x, y) = ((cols - w) / 2 + 1, (rows.saturating_sub(h)) / 2 + 1);
             let line = |out: &mut Vec<u8>, r: usize, text: &str, style: &str| {
                 let _ = write!(out, "\x1b[{};{x}H{SELECT_BG}{style}{}\x1b[0m", y + r, fit(text, w));
             };
             line(out, 0, "", "");
             line(out, 1, "  Google account (enter: use · esc: close)", "\x1b[1m");
-            if list.is_empty() {
+            if refused {
+                let from = self.client.jar().map_or(String::new(), |j| j.source.clone());
+                line(out, 2, "  YouTube did not accept this login.", "");
+                line(out, 3, &format!("  from {from}"), DIM);
+                line(out, 4, "  Sign in again there (a copied login expires).", DIM);
+            } else if list.is_empty() {
                 line(out, 2, "  loading…", DIM);
             }
             for (i, a) in list.iter().enumerate() {
@@ -1609,6 +1619,24 @@ impl App {
         self.timeline.set((rows.saturating_sub(1), from, width));
         self.hits.clear();
         self.hits.push((0, rows.saturating_sub(1), 0, cols, Hit::Picture));
+    }
+
+    /// The tallest stream worth fetching: the `quality` setting, or less when
+    /// the picture drawn at this window size and scale has fewer pixels. A
+    /// taller stream is scaled down to the same picture, so it only costs
+    /// decoding (1080p60 is ~2 cores on a laptop CPU, 720p60 ~1). Never below
+    /// 480p: low streams are compressed hard.
+    fn stream_quality(&self) -> u32 {
+        let ceiling = self.config.quality;
+        let Ok(size) = term::size() else { return ceiling };
+        let style = if self.video_kitty.is_some() { self.config.style } else { self.config.style.fallback() };
+        let rows = size.rows.saturating_sub(1).max(1);
+        // a 16:9 picture: what most videos are
+        let layout = video_layout((1920, 1080), style, size.cols, rows, self.cell, self.config.scale);
+        let (_, _, w, h) = layout.fit;
+        let need = (h as u32).max(w as u32 * 9 / 16);
+        let fits = QUALITIES.into_iter().filter(|q| *q >= 480).find(|q| *q >= need).unwrap_or(4320);
+        fits.min(ceiling)
     }
 
     /// What the decoder should output: the full picture for the image style,
@@ -1945,6 +1973,7 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
         grid_cols: 1,
         accounts: None,
         account_sel: 0,
+        accounts_refused: false,
         account_name: None,
         status: None,
         cell: std::env::var("YT_CELL").ok().and_then(|v| { let (a, b) = v.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).or(caps.cell).or(size.cell).unwrap_or((8, 16)),
