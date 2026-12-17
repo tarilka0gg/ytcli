@@ -1574,7 +1574,10 @@ impl App {
             let (vw, vh) = self.playing.as_ref().map_or(img.size, |(_, p)| (p.stream.width, p.stream.height));
             let layout = video_layout((vw, vh), style, cols, area_rows, self.cell, self.config.scale);
             let fine = layout.fine;
-            let samples = video_samples(img, &layout);
+            // 4x mini video: the layer straight from the frame, in one pass
+            // (no samples, no text cells); the samples otherwise
+            let one_pass = fine && layout.style == Style::Mini;
+            let samples = (!one_pass).then(|| video_samples(img, &layout));
             if fine && self.video_text {
                 // no text layer at this size: wipe "loading…" and old letters
                 if let Some(t) = &mut self.tiles {
@@ -1590,13 +1593,21 @@ impl App {
             let (lc, lr) = if fine { (cols, area_rows) } else { (o.cols, o.layer_rows.unwrap_or(o.rows).min(o.rows)) };
             // the layer is drawn straight into the memory the terminal reads
             let mut text = None;
-            match (underlay::layer_size(&samples, layout.style, o), &mut self.video_kitty) {
+            let size = match &samples {
+                Some(s) => underlay::layer_size(s, layout.style, o),
+                None => underlay::layer_size_for(layout.style, o),
+            };
+            match (size, &mut self.video_kitty) {
                 (Some(size), Some(k)) => {
                     if k
                         // into one of a few buffers made once: it holds an old
                         // picture, which the drawing replaces whole
-                        .place_over(out, size, 0, 0, lc, lr, true, |buf| {
-                            text = Some(underlay::render_samples_over(&samples, layout.style, o, buf));
+                        .place_over(out, size, 0, 0, lc, lr, true, |buf| match &samples {
+                            Some(s) => text = Some(underlay::render_samples_over(s, layout.style, o, buf)),
+                            None => {
+                                let (ox, oy, _, _) = layout.fit;
+                                underlay::render_yuv420_layer(&img.data, img.size, (ox, oy), layout.style, o, buf);
+                            }
                         })
                         .is_ok()
                     {
@@ -1611,8 +1622,8 @@ impl App {
                 }
                 _ => {}
             }
-            if !fine {
-                let frame = text.unwrap_or_else(|| underlay::render_samples(&samples, layout.style, o));
+            if let Some(samples) = samples.as_ref().filter(|_| !fine) {
+                let frame = text.unwrap_or_else(|| underlay::render_samples(samples, layout.style, o));
                 frame.write_text(out, 0, 0);
             }
         } else if full {

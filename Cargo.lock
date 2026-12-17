@@ -1203,7 +1203,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 [[package]]
 name = "underlay"
 version = "0.1.1"
-source = "git+https://github.com/tarilka0gg/underlay?rev=95eab330a2e2d4f166f7532437a519be9548cf27#95eab330a2e2d4f166f7532437a519be9548cf27"
+source = "git+https://github.com/tarilka0gg/underlay?rev=bd1a061c3d555ec678429b945f253cc6297354ba#bd1a061c3d555ec678429b945f253cc6297354ba"
 dependencies = [
  "base64",
  "image",
