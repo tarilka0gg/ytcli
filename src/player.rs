@@ -675,16 +675,27 @@ fn video_decoder(stream: &Stream, at: f64, size: (u32, u32)) -> Option<VideoFeed
     let scalers = if big && !matches!(hw, Some(Hw::Vaapi(_))) { "8" } else { "1" };
     // fewer frames first: on the GPU this drops them before they are copied back
     let limit = if rate < stream.fps { format!("fps={fps},") } else { String::new() };
+    // Enlarging on the CPU: ffmpeg sends the video's own size and the reader
+    // enlarges it (underlay::resize_yuv420): cheaper than ffmpeg's scaler,
+    // and a quarter of the bytes through the pipe. YT_NATIVE=0: ffmpeg scales.
+    let (sw, sh) = (stream.width, stream.height);
+    let native = hw.is_none() && sw >= 2 && sh >= 2 && sw <= w && sh <= h && (sw, sh) != (w, h)
+        && std::env::var("YT_NATIVE").as_deref() != Ok("0");
     let filter = limit + &match hw {
         // NV12 on the GPU needs even sizes: scale there to the even size above,
         // download, cut the odd column/row off on the CPU
         Some(Hw::Vaapi(_)) => format!("scale_vaapi=w={}:h={}:format=nv12,hwdownload,format=nv12,crop={w}:{h}:0:0:exact=1", w + w % 2, h + h % 2),
+        // YouTube tags its video BT.709: taking that as the input's matrix
+        // leaves the decoder's bytes as they are (no colour conversion). The
+        // size is still given, so frames are that size whatever the stream is.
+        _ if native => format!("scale={sw}:{sh}:in_color_matrix=bt709:out_color_matrix=bt709:out_range=tv"),
         _ => format!("scale={w}:{h}:out_color_matrix=bt709:out_range=tv"),
     };
     cmd.args(["-an", "-sn", "-threads", "1", "-filter_threads", scalers, "-r", &fps, "-fps_mode", "cfr", "-vf", &filter, "-pix_fmt", "yuv420p", "-avioflags", "direct", "-f", "rawvideo", "-"]);
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let mut out = child.stdout.take()?;
-    // a 64 KiB pipe means ~60 reads (and wakeups) per frame; 1 MiB is the usual max
+    // a 64 KiB pipe means ~60 reads (and wakeups) per frame; 1 MiB is the
+    // usual max (a whole 480p frame at the video's own size)
     let _ = rustix::pipe::fcntl_setpipe_size(&out, 1 << 20);
     let (tx, frames): (SyncSender<Frame>, _) = sync_channel(2);
     let (pool, pool_rx) = channel::<Vec<u8>>();
@@ -698,11 +709,18 @@ fn video_decoder(stream: &Stream, at: f64, size: (u32, u32)) -> Option<VideoFeed
     let step = 1.0 / rate;
     std::thread::spawn(move || {
         let size = i420_len(w, h);
+        // the video's own size when enlarging here
+        let mut small = if native { vec![0u8; i420_len(sw, sh)] } else { Vec::new() };
         for n in 0u64.. {
             let mut data = pool_rx.try_recv().unwrap_or_else(|_| vec![0u8; size]);
             // buffers from before a size change
             data.resize(size, 0);
-            if out.read_exact(&mut data).is_err() {
+            if native {
+                if out.read_exact(&mut small).is_err() {
+                    break;
+                }
+                underlay::resize_yuv420(&small, (sw, sh), (w, h), &mut data);
+            } else if out.read_exact(&mut data).is_err() {
                 break;
             }
             got_writer.store(true, Ordering::Release);
