@@ -905,16 +905,29 @@ impl Playback {
     pub fn due_frame(&mut self) -> (Option<Frame>, Option<f64>) {
         let clock = self.video_clock();
         let Some(feed) = self.video.as_mut() else { return (None, None) };
+        // every frame that is due, however many are waiting: when drawing
+        // falls behind (a stall, 60 fps on a slow machine), looking at only
+        // the first three let late frames queue up behind them, and the
+        // picture stayed behind the sound
+        let mut due: Option<Frame> = None;
+        for _ in 0..240 {
+            if feed.pending.is_empty() {
+                match feed.frames.try_recv() {
+                    Ok(f) => feed.pending.push_back(f),
+                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+                }
+            }
+            if !feed.pending.front().is_some_and(|f| f.pts <= clock + 0.004) {
+                break;
+            }
+            if let Some(old) = due.replace(feed.pending.pop_front().expect("front")) {
+                let _ = feed.pool.send(old.data);
+            }
+        }
         while feed.pending.len() < 3 {
             match feed.frames.try_recv() {
                 Ok(f) => feed.pending.push_back(f),
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
-            }
-        }
-        let mut due: Option<Frame> = None;
-        while feed.pending.front().is_some_and(|f| f.pts <= clock + 0.004) {
-            if let Some(old) = due.replace(feed.pending.pop_front().expect("front")) {
-                let _ = feed.pool.send(old.data);
             }
         }
         (due, feed.pending.front().map(|f| f.pts))
