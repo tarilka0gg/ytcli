@@ -582,6 +582,15 @@ fn on_battery() -> bool {
     mains
 }
 
+/// The lowest stream height worth asking for. YouTube has 50 and 60 fps
+/// only from 720p up: a small window that 480p would fill still gets 720p,
+/// or a 60 fps video plays at 30. Not when the battery limit would throw
+/// those frames away anyway.
+pub fn lowest_height() -> u32 {
+    let cap = BATTERY_FPS.load(Ordering::Relaxed);
+    if cap > 0 && cap < 50 && on_battery() { 480 } else { 720 }
+}
+
 /// Frames per second asked of the decoder: the stream's, or the battery
 /// limit when unplugged.
 fn out_fps(stream: &Stream) -> f64 {

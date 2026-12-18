@@ -1649,7 +1649,8 @@ impl App {
     /// the picture drawn at this window size and scale has fewer pixels. A
     /// taller stream is scaled down to the same picture, so it only costs
     /// decoding (1080p60 is ~2 cores on a laptop CPU, 720p60 ~1). Never below
-    /// 480p: low streams are compressed hard.
+    /// 480p: low streams are compressed hard; and not below 720p while 60 fps
+    /// would be shown (`player::lowest_height`).
     fn stream_quality(&self) -> u32 {
         let ceiling = self.config.quality;
         let Ok(size) = term::size() else { return ceiling };
@@ -1659,7 +1660,8 @@ impl App {
         let layout = video_layout((1920, 1080), style, size.cols, rows, self.cell, self.config.scale);
         let (_, _, w, h) = layout.fit;
         let need = (h as u32).max(w as u32 * 9 / 16);
-        let fits = QUALITIES.into_iter().filter(|q| *q >= 480).find(|q| *q >= need).unwrap_or(4320);
+        let lowest = player::lowest_height();
+        let fits = QUALITIES.into_iter().filter(|q| *q >= lowest).find(|q| *q >= need).unwrap_or(4320);
         fits.min(ceiling)
     }
 
@@ -1764,12 +1766,7 @@ impl App {
 pub fn art(img: &RgbaImage, style: Style, cols: u16, rows: u16, cell: (u16, u16), scale: f32) -> (underlay::Frame, bool) {
     let mini = matches!(style, Style::OverMini | Style::EdgeMini | Style::Mini);
     if scale > 1.01 && mini {
-        let fine_cols = ((f32::from(cols) * scale).round() as u16).max(1);
-        let fine_rows = ((f32::from(rows) * scale).round() as u16).max(1);
-        let fine_cell = (
-            ((f32::from(cell.0) / scale).round() as u16).max(2),
-            ((f32::from(cell.1) / scale).round() as u16).max(4),
-        );
+        let (fine_cols, fine_rows, fine_cell) = fine_grid(cols, rows, cell, scale);
         let mut opts = Options::new(fine_cols, fine_rows, fine_cell);
         opts.max_layer_pixels = 4_000_000;
         return (underlay::render(img, Style::Mini, &opts), true);
@@ -1795,15 +1792,29 @@ struct Layout {
 /// finer. The decoder is asked for exactly `fit`'s size, so a frame goes into
 /// the samples as it is: no resizing per frame. Samples are not square, so the
 /// fit uses the real cell size to keep the picture's shape.
+/// The grid of small cells for `scale` times finer letters over `cols` x
+/// `rows` cells of `cell` pixels. A small cell is a whole number of pixels,
+/// at least 2 x 4, so it is seldom exactly the cell divided by the scale;
+/// `scale` times the cells would then make a layer larger or smaller than
+/// its place in the window, and the terminal would resample every frame
+/// (slow, and it blurs the letters' pixel rows into bands). The grid is as
+/// many small cells as fit that place: the layer is shown pixel for pixel.
+fn fine_grid(cols: u16, rows: u16, cell: (u16, u16), scale: f32) -> (u16, u16, (u16, u16)) {
+    let fine_cell = (
+        ((f32::from(cell.0) / scale).round() as u16).max(2),
+        ((f32::from(cell.1) / scale).round() as u16).max(4),
+    );
+    let fit = |n: u16, cell: u16, fine: u16| {
+        let room = (u32::from(n) * u32::from(cell.max(1)) + u32::from(fine) / 2) / u32::from(fine);
+        room.clamp(1, u32::from(u16::MAX)) as u16
+    };
+    (fit(cols, cell.0, fine_cell.0), fit(rows, cell.1, fine_cell.1), fine_cell)
+}
+
 fn video_layout(video: (u32, u32), style: Style, cols: u16, rows: u16, cell: (u16, u16), scale: f32) -> Layout {
     let mini = matches!(style, Style::OverMini | Style::EdgeMini | Style::Mini);
     let (style, gcols, grows, gcell, max, fine) = if scale > 1.01 && mini {
-        let fine_cols = ((f32::from(cols) * scale).round() as u16).max(1);
-        let fine_rows = ((f32::from(rows) * scale).round() as u16).max(1);
-        let fine_cell = (
-            ((f32::from(cell.0) / scale).round() as u16).max(2),
-            ((f32::from(cell.1) / scale).round() as u16).max(4),
-        );
+        let (fine_cols, fine_rows, fine_cell) = fine_grid(cols, rows, cell, scale);
         (Style::Mini, fine_cols, fine_rows, fine_cell, 4_000_000, true)
     } else {
         (style, cols, rows, cell, 2_000_000, false)
@@ -1816,7 +1827,11 @@ fn video_layout(video: (u32, u32), style: Style, cols: u16, rows: u16, cell: (u1
     let k = (area.0 / vw).min(area.1 / vh);
     let fw = ((vw * k * sw as f32 / area.0).round() as usize).clamp(1, sw);
     let fh = ((vh * k * sh as f32 / area.1).round() as usize).clamp(1, sh);
-    Layout { style, opts, fine, grid: (sw, sh), fit: ((sw - fw) / 2, (sh - fh) / 2, fw, fh) }
+    // an even height on an even row: underlay's one-pass video path needs a
+    // letter's two samples to be one chroma row, and the other path costs
+    // many times more (0.7 of a core against 0.04 for a 752 x 423 picture)
+    let fh = if fh > 2 { fh & !1 } else { fh };
+    Layout { style, opts, fine, grid: (sw, sh), fit: ((sw - fw) / 2, ((sh - fh) / 2) & !1, fw, fh) }
 }
 
 /// One video frame as samples of the layout's grid. The decoder delivers the
@@ -2058,8 +2073,11 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
         let size = term::size()?;
         if size != last_size {
             last_size = size;
+            // a font made larger or smaller changes the cells, not only
+            // how many there are: the size asked for at the start (caps)
+            // no longer holds, the window's own figures do
             if let Some(c) = size.cell
-                && caps.cell.is_none()
+                && std::env::var_os("YT_CELL").is_none()
             {
                 app.cell = c;
             }
@@ -2237,4 +2255,30 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
     }
     drop(screen);
     Ok(())
+}
+
+#[cfg(test)]
+mod fine_grid_tests {
+    use super::fine_grid;
+
+    #[test]
+    fn large_cells_keep_the_grid_asked_for() {
+        // 20 x 40 cells, 5x finer: 4 x 8 small cells tile each cell exactly
+        assert_eq!(fine_grid(100, 30, (20, 40), 5.0), (500, 150, (4, 8)));
+        assert_eq!(fine_grid(100, 30, (10, 20), 2.0), (200, 60, (5, 10)));
+    }
+
+    #[test]
+    fn small_cells_get_a_grid_that_fits_the_window() {
+        // 8 x 17 cells cannot be 5x finer than 2 x 4: 91 x 24 cells are
+        // 728 x 408 pixels, so 364 x 102 small cells
+        assert_eq!(fine_grid(91, 24, (8, 17), 5.0), (364, 102, (2, 4)));
+        // 7 x 16: 102 x 26 cells are 714 x 416 pixels
+        assert_eq!(fine_grid(102, 26, (7, 16), 5.0), (357, 104, (2, 4)));
+        // a small cell rounded up or down misses as well: 10 cells of 8 x 16
+        // pixels hold 27 x 32 small cells of 3 x 5
+        assert_eq!(fine_grid(10, 10, (8, 16), 3.0), (27, 32, (3, 5)));
+        // 10 x 22 cells: 72 x 20 of them are 720 x 440 pixels
+        assert_eq!(fine_grid(72, 20, (10, 22), 5.0), (360, 110, (2, 4)));
+    }
 }
