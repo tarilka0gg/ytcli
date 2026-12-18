@@ -32,6 +32,17 @@ The command is `yt`.
 - **Sound in the background.** Leave the video with `Esc` and it keeps playing as audio while you browse; `w` brings the picture back. When a video ends, the next one in the list plays, it repeats, or it stops (`e`); `l` loops the current video. Sponsor reads, self-promotion and "like and subscribe" parts are skipped with [SponsorBlock](https://sponsor.ajay.app) (`s` switches it off); the lookup sends only a 4-digit hash prefix, never the video id.
 - **Mouse.** Click tabs, tiles and channels, scroll with the wheel, click the timeline to jump.
 
+## Install from a release
+
+The [release archive](https://github.com/tarilka0gg/ytcli/releases/latest) for Linux x86_64 has `yt` together with what it needs at runtime: `ffmpeg`, `yt-dlp` and `deno`. Nothing else to install, on any distro with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 and later) and the ALSA library (`libasound.so.2`: `libasound2` on Debian and Ubuntu, `alsa-lib` elsewhere; desktops have it) with ALSA or PipeWire's ALSA layer for sound.
+
+```sh
+tar xf yt-1.0.0-linux-x86_64.tar.xz
+yt-1.0.0-linux-x86_64/install.sh      # copies to ~/.local/share/yt, links ~/.local/bin/yt
+```
+
+Or run `yt-1.0.0-linux-x86_64/yt` from where it is. `yt` uses the tools in the `yt-tools` folder beside it before any on the system. YouTube changes often: keep the bundled `yt-dlp` current with `~/.local/share/yt/yt-tools/yt-dlp -U`.
+
 ## Build and install
 
 Linux, with Rust 1.88 or newer, a C compiler, ALSA headers and pkg-config:

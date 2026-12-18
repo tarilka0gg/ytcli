@@ -1895,7 +1895,25 @@ fn log_error(id: &str, why: &str) -> bool {
     std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| f.write_all(line.as_bytes())).is_ok()
 }
 
+/// A release archive carries ffmpeg, yt-dlp and deno in `yt-tools` beside
+/// the program: put that folder first on PATH, so they are the ones used
+/// (yt-dlp finds deno there too) whatever the system has or lacks. The
+/// program's own path is the real file's, so a link to `yt` elsewhere works.
+fn use_bundled_tools() {
+    let Some(tools) = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("yt-tools"))) else { return };
+    if !tools.is_dir() {
+        return;
+    }
+    let mut paths = vec![tools];
+    paths.extend(std::env::var_os("PATH").iter().flat_map(std::env::split_paths));
+    if let Ok(joined) = std::env::join_paths(paths) {
+        // SAFETY: the first thing main does; no other thread exists yet.
+        unsafe { std::env::set_var("PATH", joined) };
+    }
+}
+
 fn main() {
+    use_bundled_tools();
     // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
     unsafe {
         let handler = on_stop_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
