@@ -212,6 +212,19 @@ fn parse_stream(v: &Value) -> Result<Stream, String> {
 /// Sound waiting this long for data while playing: its decoder starts again.
 const STALL: Duration = Duration::from_secs(6);
 
+/// Whether this ffmpeg's http reader knows `-request_size` (asked once).
+fn ffmpeg_has_request_size() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| {
+        Command::new("ffmpeg")
+            .args(["-hide_banner", "-h", "protocol=http"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("-request_size "))
+    })
+}
+
 fn ffmpeg_input(cmd: &mut Command, url: &str, at: f64, live: bool, agent: Option<&str>) {
     cmd.args(["-nostdin", "-v", "error"]);
     if url.starts_with("http") {
@@ -224,7 +237,10 @@ fn ffmpeg_input(cmd: &mut Command, url: &str, at: f64, live: bool, agent: Option
         // YouTube throttles open-ended ranges (`bytes=N-`) to ~250 KB/s after a
         // short burst; bounded ranges come at full speed. Measured on a 720p
         // stream: video start 0.75 -> 0.11 s, seek 3.7 -> 0.2 s.
-        cmd.args(["-request_size", "10000000"]);
+        // (the option came in FFmpeg 8.0; older ones stop on it as unknown)
+        if ffmpeg_has_request_size() {
+            cmd.args(["-request_size", "10000000"]);
+        }
     }
     if let Some(a) = agent {
         cmd.args(["-user_agent", a]);
