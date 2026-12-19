@@ -43,6 +43,8 @@ yt-1.0.0-linux-x86_64/install.sh      # copies to ~/.local/share/yt, links ~/.lo
 
 Or run `yt-1.0.0-linux-x86_64/yt` from where it is. `yt` uses the tools in the `yt-tools` folder beside it before any on the system. YouTube changes often: keep the bundled `yt-dlp` current with `~/.local/share/yt/yt-tools/yt-dlp -U`.
 
+Releases after 1.0.0 update themselves: `yt --update` downloads the newest release, checks its checksum, puts it in place of the installed one and brings the bundled `yt-dlp` up to date. Settings stay. A `yt` built from source is only told that a newer release is out.
+
 ## Build and install
 
 Linux, with Rust 1.88 or newer, a C compiler, ALSA headers and pkg-config:
@@ -121,7 +123,7 @@ pipx upgrade yt-dlp    # or yt-dlp -U for the standalone file
 | `e` | when it finishes: play the next video of the list / repeat / stop |
 | `z` | ASCII size: 1x / 2x / 3x / 4x / 5x finer than the terminal grid |
 | `s` | SponsorBlock on/off: skips sponsor reads, self-promotion and subscribe reminders (on by default) |
-| `r` | quality: up to 360p … 4320p |
+| `r` | quality: steps through the streams that change the picture, up to the one that covers the window (a taller one would look the same and cost more decoding) |
 | `esc` | back to the list, sound keeps playing |
 | `q` | stop |
 

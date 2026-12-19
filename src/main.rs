@@ -8,6 +8,7 @@ mod streams;
 mod termio;
 mod thumbs;
 mod tiles;
+mod update;
 mod yt;
 
 use config::{Config, QUALITIES};
@@ -730,11 +731,25 @@ impl App {
                 self.say(format!("style: {}", self.config.style.name()));
             }
             Key::Char('r') => {
-                let i = QUALITIES.iter().position(|q| *q == self.config.quality).map_or(2, |i| (i + 1) % QUALITIES.len());
-                self.config.quality = QUALITIES[i];
+                // only the steps that change the picture: a stream taller
+                // than the window can show is scaled down to the same one
                 let (video, at) = (video.clone(), clock);
-                self.say(format!("quality: up to {}p", self.config.quality));
-                self.play(video, at);
+                let before = self.stream_quality();
+                let top = self.shown_quality();
+                let steps: Vec<u32> = QUALITIES.into_iter().filter(|q| *q <= top).collect();
+                let i = steps.iter().position(|q| *q == before).map_or(0, |i| (i + 1) % steps.len().max(1));
+                let next = steps.get(i).copied().unwrap_or(top);
+                if next >= top {
+                    // the top step is no ceiling: a larger window gets more
+                    self.config.quality = QUALITIES[QUALITIES.len() - 1];
+                    self.say(format!("quality: {top}p, all this window can show"));
+                } else {
+                    self.config.quality = next;
+                    self.say(format!("quality: up to {next}p"));
+                }
+                if self.stream_quality() != before {
+                    self.play(video, at);
+                }
             }
             Key::Char('o') => open_in_browser(&video.url()),
             Key::Char('e') => self.cycle_at_end(),
@@ -1652,7 +1667,13 @@ impl App {
     /// 480p: low streams are compressed hard; and not below 720p while 60 fps
     /// would be shown (`player::lowest_height`).
     fn stream_quality(&self) -> u32 {
-        let ceiling = self.config.quality;
+        self.shown_quality().min(self.config.quality)
+    }
+
+    /// The lowest stream that covers the picture as it is drawn now: nothing
+    /// above it changes what is seen.
+    fn shown_quality(&self) -> u32 {
+        let ceiling = QUALITIES[QUALITIES.len() - 1];
         let Ok(size) = term::size() else { return ceiling };
         let style = if self.video_kitty.is_some() { self.config.style } else { self.config.style.fallback() };
         let rows = size.rows.saturating_sub(1).max(1);
@@ -1661,8 +1682,7 @@ impl App {
         let (_, _, w, h) = layout.fit;
         let need = (h as u32).max(w as u32 * 9 / 16);
         let lowest = player::lowest_height();
-        let fits = QUALITIES.into_iter().filter(|q| *q >= lowest).find(|q| *q >= need).unwrap_or(4320);
-        fits.min(ceiling)
+        QUALITIES.into_iter().filter(|q| *q >= lowest).find(|q| *q >= need).unwrap_or(ceiling)
     }
 
     /// What the decoder should output: the full picture for the image style,
@@ -1860,6 +1880,7 @@ options:
   --cookies PATH   browser profile folder or cookies.txt to sign in with
                    (default: the Firefox/Zen/LibreWolf profile signed in to YouTube)
   --no-login       browse without your account
+  --update         install the newest release in place of this one
   -h, --help       this text
 
 needs yt-dlp and ffmpeg. Settings: ~/.config/ytcli/config";
@@ -1945,6 +1966,13 @@ fn main() {
             }
             "--cookies" => config.cookies = args.next().map(PathBuf::from),
             "--no-login" => no_login = true,
+            "--update" => {
+                if let Err(e) = update::run() {
+                    eprintln!("yt: {e}");
+                    std::process::exit(1);
+                }
+                return;
+            }
             _ => words.push(a),
         }
     }
