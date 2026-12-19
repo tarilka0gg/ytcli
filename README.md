@@ -37,11 +37,11 @@ The command is `yt`.
 The [release archive](https://github.com/tarilka0gg/ytcli/releases/latest) for Linux x86_64 has `yt` together with what it needs at runtime: `ffmpeg`, `yt-dlp` and `deno`. Nothing else to install, on any distro with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 and later) and the ALSA library (`libasound.so.2`: `libasound2` on Debian and Ubuntu, `alsa-lib` elsewhere; desktops have it) with ALSA or PipeWire's ALSA layer for sound.
 
 ```sh
-tar xf yt-1.0.0-linux-x86_64.tar.xz
-yt-1.0.0-linux-x86_64/install.sh      # copies to ~/.local/share/yt, links ~/.local/bin/yt
+tar xf yt-1.0.1-linux-x86_64.tar.xz
+yt-1.0.1-linux-x86_64/install.sh      # copies to ~/.local/share/yt, links ~/.local/bin/yt
 ```
 
-Or run `yt-1.0.0-linux-x86_64/yt` from where it is. `yt` uses the tools in the `yt-tools` folder beside it before any on the system. YouTube changes often: keep the bundled `yt-dlp` current with `~/.local/share/yt/yt-tools/yt-dlp -U`.
+Or run `yt-1.0.1-linux-x86_64/yt` from where it is. `yt` uses the tools in the `yt-tools` folder beside it before any on the system. YouTube changes often: keep the bundled `yt-dlp` current with `~/.local/share/yt/yt-tools/yt-dlp -U`.
 
 Releases after 1.0.0 update themselves: `yt --update` downloads the newest release, checks its checksum, puts it in place of the installed one and brings the bundled `yt-dlp` up to date. Settings stay. A `yt` built from source is only told that a newer release is out.
 

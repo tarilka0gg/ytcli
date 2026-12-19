@@ -1,6 +1,6 @@
 [package]
 name = "ytcli"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 rust-version = "1.88"
 description = "A light terminal YouTube player: your feeds through your browser's login, video drawn in the terminal with underlay"
