@@ -406,12 +406,18 @@ fn logged_in_said(value: &Value) -> Option<bool> {
 /// Text from `{simpleText}`, `{runs: [{text}]}` or `{content}`.
 fn text(v: &Value) -> String {
     if let Some(s) = v["simpleText"].as_str().or(v["content"].as_str()) {
-        return s.to_string();
+        return plain(s);
     }
     v["runs"]
         .as_array()
-        .map(|runs| runs.iter().filter_map(|r| r["text"].as_str()).collect())
+        .map(|runs| plain(&runs.iter().filter_map(|r| r["text"].as_str()).collect::<String>()))
         .unwrap_or_default()
+}
+
+/// Text from YouTube as it may go to the terminal: no control characters
+/// (an escape would be obeyed, a newline or a tab would break the layout).
+pub fn plain(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
 }
 
 fn collect(v: &Value, page: &mut Page) {
@@ -714,6 +720,12 @@ mod tests {
         // nothing listens on port 1
         c.origin = "http://127.0.0.1:1".into();
         assert!(c.accounts().unwrap_err().contains("unreachable"));
+    }
+
+    #[test]
+    fn titles_cannot_command_the_terminal() {
+        assert_eq!(text(&json!({"simpleText": "a\u{1b}[2Jb\nc\td"})), "a [2Jb c d");
+        assert_eq!(text(&json!({"runs": [{"text": "x\u{9b}"}, {"text": "y"}]})), "x y");
     }
 
     #[test]

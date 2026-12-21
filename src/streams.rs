@@ -213,8 +213,8 @@ fn parse(v: &Value, quality: u32) -> Result<Stream, String> {
         duration: details["lengthSeconds"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0.0),
         live: false,
         user_agent: Some(USER_AGENT.to_string()),
-        title: details["title"].as_str().unwrap_or_default().to_string(),
-        channel: details["author"].as_str().unwrap_or_default().to_string(),
+        title: crate::yt::plain(details["title"].as_str().unwrap_or_default()),
+        channel: crate::yt::plain(details["author"].as_str().unwrap_or_default()),
     };
     if let Some(f) = video {
         stream.video = Some(f.url.to_string());

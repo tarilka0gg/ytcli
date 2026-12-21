@@ -233,13 +233,41 @@ fn now_secs(d: f64) -> String {
     }
 }
 
+/// `s` in pieces that are shown together, with the columns each takes: a
+/// character with the marks on it. U+FE0F shows its one-column character as
+/// a two-column emoji; counting it keeps a line from running past its end.
+fn clusters(s: &str) -> impl Iterator<Item = (&str, usize)> {
+    let mut rest = s;
+    std::iter::from_fn(move || {
+        let mut chars = rest.char_indices();
+        let (_, first) = chars.next()?;
+        let mut width = first.width().unwrap_or(0);
+        let mut end = first.len_utf8();
+        for (at, c) in chars {
+            if c.width().unwrap_or(0) > 0 {
+                break;
+            }
+            if c == '\u{fe0f}' && width == 1 {
+                width = 2;
+            }
+            end = at + c.len_utf8();
+        }
+        let (head, tail) = rest.split_at(end);
+        rest = tail;
+        Some((head, width))
+    })
+}
+
+fn columns(s: &str) -> usize {
+    clusters(s).map(|c| c.1).sum()
+}
+
 /// `s` cut or padded to exactly `width` columns.
 fn fit(s: &str, width: usize) -> String {
     let mut out = String::new();
     let mut used = 0;
-    let total = s.width();
-    for ch in s.chars() {
-        let w = ch.width().unwrap_or(0);
+    let total = columns(s);
+    for (piece, w) in clusters(s) {
         if total > width && used + w + 1 > width {
             if used < width {
                 out.push('…');
@@ -250,25 +278,34 @@ fn fit(s: &str, width: usize) -> String {
         if used + w > width {
             break;
         }
-        out.push(ch);
+        out.push_str(piece);
         used += w;
     }
     out.extend(std::iter::repeat_n(' ', width.saturating_sub(used)));
     out
 }
 
-/// Word-wrapped lines no wider than `width`.
+/// Word-wrapped lines no wider than `width`. A word wider than a line (a
+/// title in Japanese or Chinese has no spaces) is cut where the line ends.
 fn wrap(s: &str, width: usize, max_lines: usize) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     let mut line = String::new();
     for word in s.split_whitespace() {
-        if !line.is_empty() && line.width() + 1 + word.width() > width {
+        if !line.is_empty() && columns(&line) + 1 + columns(word) > width {
             lines.push(std::mem::take(&mut line));
         }
         if !line.is_empty() {
             line.push(' ');
         }
-        line.push_str(word);
+        let mut used = columns(&line);
+        for (piece, w) in clusters(word) {
+            if used + w > width && used > 0 {
+                lines.push(std::mem::take(&mut line));
+                used = 0;
+            }
+            line.push_str(piece);
+            used += w;
+        }
     }
     if !line.is_empty() {
         lines.push(line);
@@ -1345,7 +1382,7 @@ impl App {
     /// the width at most), the chosen one's videos as tiles on the right.
     fn draw_channels(&mut self, out: &mut Vec<u8>, size: term::Size) {
         let (cols, rows) = (usize::from(size.cols), usize::from(size.rows));
-        let longest = self.channels.iter().map(|c| c.name.width()).max().unwrap_or(16);
+        let longest = self.channels.iter().map(|c| columns(&c.name)).max().unwrap_or(16);
         let left_w = (longest + 3).clamp(12, (cols / 4).max(12)).min(cols.saturating_sub(20));
         let right = left_w + 2;
         let right_w = cols.saturating_sub(right);
@@ -1868,7 +1905,7 @@ impl App {
         let bar_w = (cols / 6).clamp(10, 40).min(avail);
         let after_bar = avail - bar_w;
         // the title keeps up to a third of the line before keys take the rest
-        let want_title = v.title.width();
+        let want_title = columns(&v.title);
         let mut title_w = want_title.min((cols / 3).max(16)).min(after_bar);
         let mut keys = String::new();
         let mut keys_w = 0;
@@ -2467,6 +2504,29 @@ fn run(config: Config, may_login: bool, start: String) -> io::Result<()> {
     }
     drop(screen);
     Ok(())
+}
+
+#[cfg(test)]
+mod text_tests {
+    use super::{fit, wrap};
+    use unicode_width::UnicodeWidthStr;
+
+    #[test]
+    fn emoji_shown_as_pictures_take_two_columns() {
+        // a heart and U+FE0F: one column by itself, two as an emoji
+        let s = "\u{2764}\u{fe0f}\u{2764}\u{fe0f}\u{2764}\u{fe0f}";
+        for width in 1..9 {
+            assert!(fit(s, width).width() == width, "{width}: {:?}", fit(s, width));
+        }
+    }
+
+    #[test]
+    fn a_title_without_spaces_goes_on_the_next_line() {
+        let lines = wrap("日本語のとても長いタイトルです", 10, 3);
+        assert_eq!(lines, ["日本語のと", "ても長いタ", "イトルです"]);
+        assert_eq!(wrap("a bb ccc", 4, 3), ["a bb", "ccc"]);
+        assert_eq!(wrap("ab cdefghij", 4, 3), ["ab", "cdef", "ghij"]);
+    }
 }
 
 #[cfg(test)]

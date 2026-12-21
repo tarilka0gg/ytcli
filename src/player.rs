@@ -167,8 +167,8 @@ fn parse_stream(v: &Value) -> Result<Stream, String> {
         duration: num(&v["duration"]),
         live: v["is_live"].as_bool().unwrap_or(false),
         user_agent: agent(v),
-        title: v["title"].as_str().unwrap_or_default().to_string(),
-        channel: v["channel"].as_str().or(v["uploader"].as_str()).unwrap_or_default().to_string(),
+        title: crate::yt::plain(v["title"].as_str().unwrap_or_default()),
+        channel: crate::yt::plain(v["channel"].as_str().or(v["uploader"].as_str()).unwrap_or_default()),
     };
     let set_video = |s: &mut Stream, f: &Value, url: &str| {
         s.video = Some(url.to_string());
