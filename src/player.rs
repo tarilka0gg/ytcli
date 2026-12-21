@@ -559,6 +559,9 @@ pub enum Tick {
     Ended,
     /// The server refuses the stream URLs: resolve the video again.
     Refused,
+    /// The sound plays but the picture's decoder ends without a picture,
+    /// again and again.
+    NoPicture,
 }
 
 /// Frames per second drawn at most on battery, from the `battery_fps`
@@ -793,6 +796,8 @@ pub struct Playback {
     /// restarts in a row that did not bring it back.
     starved_since: Option<Instant>,
     stalls: u32,
+    /// Picture decoders in a row that ended without a picture.
+    blank: u32,
     /// The pictures' clock: wall time steered toward the audio clock, which
     /// moves in steps of a whole audio period (85 ms).
     smooth: Option<(f64, Instant)>,
@@ -856,6 +861,7 @@ impl Playback {
             last_restart: Instant::now(),
             starved_since: None,
             stalls: 0,
+            blank: 0,
             smooth: None,
         })
     }
@@ -872,6 +878,11 @@ impl Playback {
 
     pub fn heard(&self) -> bool {
         self.shared.heard_any.load(Ordering::Relaxed)
+    }
+
+    /// Sound has come, and a picture too where one is being decoded.
+    pub fn healthy(&self) -> bool {
+        self.heard() && self.video.as_ref().is_none_or(|v| v.got.load(Ordering::Acquire))
     }
 
     pub fn paused(&self) -> bool {
@@ -1107,7 +1118,15 @@ impl Playback {
             .as_ref()
             .is_some_and(|v| v.done.load(Ordering::Acquire) && v.pending.is_empty());
         if video_dead && !near_end && !self.stream.live && self.last_restart.elapsed() > Duration::from_secs(3) {
+            // its URL may be refused while the sound's still works: after
+            // two that brought nothing, say so instead of trying for ever
+            let got = self.video.as_ref().is_some_and(|v| v.got.load(Ordering::Acquire));
+            self.blank = if got { 0 } else { self.blank + 1 };
             self.last_restart = Instant::now();
+            if self.blank >= 2 {
+                self.blank = 0;
+                return Tick::NoPicture;
+            }
             self.video = video_decoder(&self.stream, clock, self.size);
         }
         Tick::Playing
@@ -1154,6 +1173,46 @@ mod tests {
         assert_eq!(kept(&["Error opening input files: Connection refused"]), "Error opening input files: Connection refused");
         // URLs never reach the log
         assert_eq!(kept(&tail[1..2]), "Error opening input file <url>");
+    }
+
+    /// Needs ffmpeg and an audio output; passes over a machine without one.
+    #[test]
+    fn a_picture_that_never_comes_is_reported() {
+        let sound = std::env::temp_dir().join(format!("ytcli-test-{}.wav", std::process::id()));
+        let made = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", "60"])
+            .arg(&sound)
+            .status();
+        if !made.is_ok_and(|s| s.success()) {
+            return;
+        }
+        let stream = Stream {
+            video: Some("/nonexistent/picture".into()),
+            audio: sound.display().to_string(),
+            width: 64,
+            height: 36,
+            vcodec: String::new(),
+            fps: 30.0,
+            duration: 60.0,
+            live: false,
+            user_agent: None,
+            title: String::new(),
+            channel: String::new(),
+        };
+        let Ok(mut p) = Playback::start(stream, 0.0, 0.0, true) else {
+            let _ = std::fs::remove_file(&sound);
+            return;
+        };
+        let start = Instant::now();
+        let mut said = Tick::Playing;
+        while said == Tick::Playing && start.elapsed() < Duration::from_secs(12) {
+            std::thread::sleep(Duration::from_millis(100));
+            p.due_frame();
+            said = p.tick();
+        }
+        let _ = std::fs::remove_file(&sound);
+        assert_eq!(said, Tick::NoPicture);
+        assert!(!p.healthy());
     }
 
     #[test]

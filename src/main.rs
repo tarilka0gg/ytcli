@@ -206,6 +206,8 @@ struct App {
     bar_line: Option<String>,
     /// Video id and how often its URLs were fetched again after a refusal.
     refetched: (String, u32),
+    /// The video whose picture alone already made yt fetch new URLs.
+    blanked: String,
     /// Streams resolved lately (video id, quality, stream), newest last:
     /// playing one again needs no yt-dlp while its URLs are good.
     streams: Vec<(String, u32, player::Stream)>,
@@ -2178,6 +2180,7 @@ fn run(config: Config, may_login: bool, start: String) -> io::Result<()> {
         last_frame: None,
         bar_line: None,
         refetched: (String::new(), 0),
+        blanked: String::new(),
         streams: Vec::new(),
         segments: (String::new(), Vec::new()),
         from_tab: None,
@@ -2243,7 +2246,7 @@ fn run(config: Config, may_login: bool, start: String) -> io::Result<()> {
         if app.refetched.1 > 0
             && let Some((v, p)) = &app.playing
             && v.id == app.refetched.0
-            && p.heard()
+            && p.healthy()
         {
             app.refetched.1 = 0;
         }
@@ -2279,6 +2282,25 @@ fn run(config: Config, may_login: bool, start: String) -> io::Result<()> {
                 let what = format!("{head}{}", if why.is_empty() { String::new() } else { format!(" (ffmpeg: {why})") });
                 let logged = log_error(&video.id, &what);
                 app.say(if logged { format!("{what}  (all of it: ~/.cache/ytcli/errors.log)") } else { what });
+            }
+        }
+        // the picture alone fails: new URLs once, then the sound goes on
+        if tick == player::Tick::NoPicture
+            && let Some((video, p)) = &mut app.playing
+        {
+            if app.blanked == video.id {
+                p.set_video(false);
+                app.say("no picture for this video (refused or not decodable); the sound goes on");
+            } else {
+                app.blanked = video.id.clone();
+                let (video, at, carry) = (video.clone(), p.clock(), Carry { paused: p.paused(), listening: app.view == View::List });
+                app.streams.retain(|(id, _, _)| *id != video.id);
+                streams::forget_visitor();
+                app.playing = None;
+                app.last_frame = None;
+                app.say("no picture from the stream, getting a new one…");
+                app.play_with(video, at, true);
+                app.carry = carry;
             }
         }
         if tick == player::Tick::Ended {
