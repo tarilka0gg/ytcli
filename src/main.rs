@@ -492,8 +492,6 @@ impl App {
         self.play_with(video, at, false);
     }
 
-    /// `full`: the whole yt-dlp, JS challenge included, and no stored stream
-    /// or player API answer (after YouTube refused one).
     /// Keep (with `resume = on`) where the playing video is left.
     fn leave(&mut self) {
         let Some((video, p)) = &self.playing else { return };
@@ -503,6 +501,8 @@ impl App {
         self.stopped.leave(&video.id, p.clock(), p.stream.duration);
     }
 
+    /// `full`: the whole yt-dlp, JS challenge included, and no stored stream
+    /// or player API answer (after YouTube refused one).
     fn play_with(&mut self, video: Video, at: f64, full: bool) {
         self.carry = Carry::default();
         self.resolving = Some((video.id.clone(), video.title.clone()));
@@ -517,7 +517,10 @@ impl App {
             return;
         }
         let jar = self.client.jar();
-        let cookie_file = self.cookie_file.clone();
+        // a file of its own: another fetch may still be reading its one
+        static FETCHES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = FETCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let cookie_file = self.cookie_file.as_ref().map(|f| f.with_extension(format!("{n}.cookies")));
         std::thread::spawn(move || {
             // YouTube's player API first (one request, no Python); yt-dlp
             // for what it refuses, and after a stream from it was refused
@@ -2526,8 +2529,12 @@ fn run(config: Config, may_login: bool, start: String) -> io::Result<()> {
     app.playing = None;
     app.config.volume = app.muted_from.unwrap_or(app.config.volume);
     app.config.save();
-    if let Some(f) = &app.cookie_file {
-        let _ = std::fs::remove_file(f);
+    // login files of fetches still under way
+    if let Ok(files) = std::fs::read_dir(cookies::private_dir()) {
+        let ours = format!("ytcli-{}.", std::process::id());
+        for f in files.flatten().filter(|f| f.file_name().to_string_lossy().starts_with(&ours)) {
+            let _ = std::fs::remove_file(f.path());
+        }
     }
     drop(screen);
     Ok(())
