@@ -2353,6 +2353,12 @@ fn run(config: Config, may_login: bool, start: String) -> io::Result<()> {
                         bar = true;
                     }
                 }
+                // a message gives way to the video's line after 3 s, paused
+                // or not (when paused nothing else redraws it)
+                if app.status.as_ref().is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(3)) {
+                    app.status = None;
+                    bar = true;
+                }
                 // at most UNANSWERED pictures on their way; a terminal that
                 // never answers is trusted again after ANSWER_WAIT
                 let waiting = app.video_pacing && app.video_unanswered >= UNANSWERED;
