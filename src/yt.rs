@@ -570,6 +570,29 @@ pub fn video_id(arg: &str) -> Option<String> {
     ok(&id).then_some(id)
 }
 
+/// Where a link says to start, in seconds (`t=90`, `t=1m30s`, `start=90`);
+/// 0 when it does not.
+pub fn start_time(link: &str) -> f64 {
+    let Some((_, query)) = link.split_once(['?', '#']) else { return 0.0 };
+    let Some(value) = query.split(['&', '#', '?']).find_map(|kv| kv.strip_prefix("t=").or_else(|| kv.strip_prefix("start="))) else { return 0.0 };
+    let (mut total, mut number) = (0.0, None::<f64>);
+    for c in value.chars() {
+        if let Some(d) = c.to_digit(10) {
+            number = Some(number.unwrap_or(0.0) * 10.0 + f64::from(d));
+            continue;
+        }
+        let unit = match c {
+            'h' => 3600.0,
+            'm' => 60.0,
+            's' => 1.0,
+            _ => return 0.0,
+        };
+        let Some(n) = number.take() else { return 0.0 };
+        total += n * unit;
+    }
+    total + number.unwrap_or(0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -699,5 +722,11 @@ mod tests {
         assert_eq!(video_id("https://youtu.be/inmtIsvuLQ0").as_deref(), Some("inmtIsvuLQ0"));
         assert_eq!(video_id("inmtIsvuLQ0").as_deref(), Some("inmtIsvuLQ0"));
         assert_eq!(video_id("lofi beats"), None);
+        assert_eq!(start_time("https://youtu.be/inmtIsvuLQ0?t=90"), 90.0);
+        assert_eq!(start_time("https://www.youtube.com/watch?v=inmtIsvuLQ0&t=1h2m3s"), 3723.0);
+        assert_eq!(start_time("https://www.youtube.com/watch?v=inmtIsvuLQ0&start=7&list=x"), 7.0);
+        assert_eq!(start_time("https://youtu.be/inmtIsvuLQ0?si=abc"), 0.0);
+        assert_eq!(start_time("https://youtu.be/inmtIsvuLQ0?t=soon"), 0.0);
+        assert_eq!(start_time("inmtIsvuLQ0"), 0.0);
     }
 }

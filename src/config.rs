@@ -63,6 +63,8 @@ pub struct Config {
     pub sponsorblock: bool,
     /// Frames per second drawn at most while on battery (0: no limit).
     pub battery_fps: u32,
+    /// A video left in the middle goes on from there next time.
+    pub resume: bool,
 }
 
 impl Default for Config {
@@ -79,6 +81,7 @@ impl Default for Config {
             by_channel: true,
             sponsorblock: true,
             battery_fps: 30,
+            resume: false,
         }
     }
 }
@@ -119,6 +122,7 @@ impl Config {
                 "cookies" if !v.is_empty() => c.cookies = Some(PathBuf::from(v)),
                 "subscriptions" => c.by_channel = v != "feed",
                 "sponsorblock" => c.sponsorblock = v != "off",
+                "resume" => c.resume = v == "on",
                 "battery_fps" => c.battery_fps = v.parse().unwrap_or(c.battery_fps),
                 _ => {}
             }
@@ -130,7 +134,7 @@ impl Config {
         let dir = dir();
         let _ = std::fs::create_dir_all(&dir);
         let text = format!(
-            "# ytcli settings\nvolume = {:.2}\nstyle = {}\n# when a video finishes: next, repeat or stop\nat_end = {}\nquality = {}\n# mini ASCII this many times finer than the terminal grid\nscale = {}\n# Google account of the browser login (a in the list picks one)\naccount = {}\n# grid or list\nview = {}\n# browser profile folder or cookies.txt (empty: found automatically)\ncookies = {}\n# subscriptions tab: channels or feed (c switches)\nsubscriptions = {}\n# skip sponsor reads, self-promotion and subscribe reminders: on or off (s switches)\nsponsorblock = {}\n# on battery draw at most this many frames a second (0: no limit); 60 fps video costs about 3x the power\nbattery_fps = {}\n",
+            "# ytcli settings\nvolume = {:.2}\nstyle = {}\n# when a video finishes: next, repeat or stop\nat_end = {}\nquality = {}\n# mini ASCII this many times finer than the terminal grid\nscale = {}\n# Google account of the browser login (a in the list picks one)\naccount = {}\n# grid or list\nview = {}\n# browser profile folder or cookies.txt (empty: found automatically)\ncookies = {}\n# subscriptions tab: channels or feed (c switches)\nsubscriptions = {}\n# skip sponsor reads, self-promotion and subscribe reminders: on or off (s switches)\nsponsorblock = {}\n# on battery draw at most this many frames a second (0: no limit); 60 fps video costs about 3x the power\nbattery_fps = {}\n# a video left in the middle goes on from there next time: on or off\nresume = {}\n",
             self.volume,
             self.style.name(),
             self.at_end.name(),
@@ -142,8 +146,94 @@ impl Config {
             if self.by_channel { "channels" } else { "feed" },
             if self.sponsorblock { "on" } else { "off" },
             self.battery_fps,
+            if self.resume { "on" } else { "off" },
         );
         let _ = std::fs::write(dir.join("config"), text);
+    }
+}
+
+/// Positions kept, the latest last.
+const POSITIONS_KEPT: usize = 200;
+/// Nothing is kept this close to the start or the end of a video.
+const AT_START: f64 = 15.0;
+const AT_END: f64 = 30.0;
+
+/// Where videos were left (`~/.cache/ytcli/positions`, `id seconds` a
+/// line). Without a file (`resume = off`) they last as long as the program.
+#[derive(Default)]
+pub struct Positions {
+    list: Vec<(String, f64)>,
+    file: Option<PathBuf>,
+}
+
+impl Positions {
+    pub fn load(keep: bool) -> Positions {
+        let file = keep
+            .then(|| {
+                std::env::var_os("XDG_CACHE_HOME")
+                    .map(PathBuf::from)
+                    .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+                    .map(|d| d.join("ytcli").join("positions"))
+            })
+            .flatten();
+        Positions::read(file)
+    }
+
+    fn read(file: Option<PathBuf>) -> Positions {
+        let list = file
+            .as_ref()
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .map(|text| {
+                text.lines()
+                    .filter_map(|l| {
+                        let (id, at) = l.split_once(' ')?;
+                        Some((id.to_string(), at.parse().ok()?))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Positions { list, file }
+    }
+
+    pub fn get(&self, id: &str) -> Option<f64> {
+        self.list.iter().find(|(i, _)| i == id).map(|p| p.1)
+    }
+
+    /// `id` was left at `at` of `duration` seconds (0: unknown).
+    pub fn leave(&mut self, id: &str, at: f64, duration: f64) {
+        if duration > 0.0 && at > duration - AT_END {
+            self.forget(id);
+        } else {
+            self.put(id, at);
+        }
+    }
+
+    pub fn put(&mut self, id: &str, at: f64) {
+        if at < AT_START {
+            return self.forget(id);
+        }
+        self.list.retain(|(i, _)| i != id);
+        self.list.push((id.to_string(), at.floor()));
+        let past = self.list.len().saturating_sub(POSITIONS_KEPT);
+        self.list.drain(..past);
+        self.save();
+    }
+
+    pub fn forget(&mut self, id: &str) {
+        let before = self.list.len();
+        self.list.retain(|(i, _)| i != id);
+        if self.list.len() != before {
+            self.save();
+        }
+    }
+
+    fn save(&self) {
+        let Some(file) = &self.file else { return };
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let text: String = self.list.iter().map(|(id, at)| format!("{id} {at}\n")).collect();
+        let _ = std::fs::write(file, text);
     }
 }
 
@@ -186,6 +276,25 @@ mod tests {
         assert_eq!(step_style(Style::OverMini, false), Style::Mini);
         // a removed style saved earlier steps into the family
         assert!(STYLES.contains(&step_style(Style::Braille, true)));
+    }
+
+    #[test]
+    fn positions_are_kept_for_videos_left_in_the_middle() {
+        let file = std::env::temp_dir().join(format!("ytcli-positions-{}", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let mut p = Positions::read(Some(file.clone()));
+        p.leave("a", 100.5, 600.0);
+        p.leave("b", 5.0, 600.0);
+        p.leave("c", 590.0, 600.0);
+        assert_eq!((p.get("a"), p.get("b"), p.get("c")), (Some(100.0), None, None));
+        assert_eq!(Positions::read(Some(file.clone())).get("a"), Some(100.0));
+        p.leave("a", 580.0, 600.0);
+        assert_eq!(Positions::read(Some(file.clone())).get("a"), None);
+        for n in 0..POSITIONS_KEPT + 3 {
+            p.put(&n.to_string(), 60.0);
+        }
+        assert_eq!((p.list.len(), p.get("2"), p.get("3")), (POSITIONS_KEPT, None, Some(60.0)));
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]

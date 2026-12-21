@@ -185,6 +185,9 @@ struct App {
     thumb_kitty: Option<Kitty>,
     thumb_shown: bool,
     video_shown: bool,
+    /// Where videos stopped, to go on from there: ones that failed, and
+    /// with `resume = on` every one left in the middle.
+    stopped: config::Positions,
     /// Video pictures the terminal has not answered yet, and when the last
     /// one went out: a slow terminal gets fewer pictures instead of a queue
     /// of them (whose shared memory would be gone by the time it reads them).
@@ -425,12 +428,28 @@ impl App {
         self.load(2, false);
     }
 
-    fn play(&mut self, video: Video, at: f64) {
+    fn play(&mut self, video: Video, mut at: f64) {
+        // from where it was left, unless a place was asked for
+        if at == 0.0
+            && let Some(left) = self.stopped.get(&video.id)
+        {
+            at = left;
+            self.say(format!("from {}, where it stopped", now_secs(left)));
+        }
         self.play_with(video, at, false);
     }
 
     /// `full`: the whole yt-dlp, JS challenge included, and no stored stream
     /// or player API answer (after YouTube refused one).
+    /// Keep (with `resume = on`) where the playing video is left.
+    fn leave(&mut self) {
+        let Some((video, p)) = &self.playing else { return };
+        if !self.config.resume || p.stream.live {
+            return;
+        }
+        self.stopped.leave(&video.id, p.clock(), p.stream.duration);
+    }
+
     fn play_with(&mut self, video: Video, at: f64, full: bool) {
         self.carry = Carry::default();
         self.resolving = Some((video.id.clone(), video.title.clone()));
@@ -605,6 +624,9 @@ impl App {
                             let same = if now == before { " (this video has no other here)" } else { "" };
                             self.say(format!("quality: {now}p{same}"));
                         }
+                        if old.is_none() {
+                            self.leave();
+                        }
                         self.playing = None;
                         let quality = self.stream_quality();
                         if stream.expires().is_some() && !self.streams.iter().any(|(id, q, _)| *id == video.id && *q == quality) {
@@ -633,6 +655,10 @@ impl App {
                         }
                     }
                     Err(e) => {
+                        // a video that was under way: the next try goes on
+                        if at > 0.0 {
+                            self.stopped.put(&video.id, at);
+                        }
                         // the whole reason, to read or send on after the
                         // status line has moved on
                         let logged = log_error(&video.id, &e);
@@ -824,6 +850,7 @@ impl App {
             }
             Key::Esc | Key::Char('b' | '\u{7f}') => self.show_list(),
             Key::Char('q' | 'x') => {
+                self.leave();
                 self.playing = None;
                 self.last_frame = None;
                 self.view = View::List;
@@ -887,6 +914,11 @@ impl App {
         let in_channel = at != self.tab;
         let (grid, step) = if self.config.grid || in_channel { (true, self.grid_cols.max(1)) } else { (false, 1) };
         let rows_per_page = if grid { step * 2 } else { 8 };
+        if key == Key::Char('x') {
+            self.leave();
+            self.playing = None;
+            return;
+        }
         let t = &mut self.tabs[at];
         let len = t.videos.len();
         match key {
@@ -934,7 +966,6 @@ impl App {
                     p.set_paused(paused);
                 }
             }
-            Key::Char('x') => self.playing = None,
             Key::Char('+' | '=' | '0') => self.set_volume(self.config.volume + 0.05),
             Key::Char('-' | '9') => self.set_volume(self.config.volume - 0.05),
             Key::Char('o') => {
@@ -1175,6 +1206,8 @@ impl App {
     fn finished(&mut self) {
         let Some((video, _)) = self.playing.take() else { return };
         self.last_frame = None;
+        // watched to the end: nothing to go back to
+        self.stopped.forget(&video.id);
         // another video was already asked for: that one comes, not the next
         if self.resolving.is_some() {
             return;
@@ -2098,6 +2131,7 @@ fn run(config: Config, may_login: bool, start: String) -> io::Result<()> {
         o.flush()?;
     }
     let caps = termio::probe();
+    let stopped = config::Positions::load(config.resume);
     let mut input = termio::Input::default();
     // YT_GRAPHICS=none|direct|zlib|shm overrides what the terminal reported
     let transfer = match std::env::var("YT_GRAPHICS").ok().as_deref() {
@@ -2181,6 +2215,7 @@ fn run(config: Config, may_login: bool, start: String) -> io::Result<()> {
         bar_line: None,
         refetched: (String::new(), 0),
         blanked: String::new(),
+        stopped,
         streams: Vec::new(),
         segments: (String::new(), Vec::new()),
         from_tab: None,
@@ -2191,7 +2226,7 @@ fn run(config: Config, may_login: bool, start: String) -> io::Result<()> {
     };
     if let Some(id) = yt::video_id(&start) {
         let v = Video { id: id.clone(), title: id, ..Video::default() };
-        app.play(v, 0.0);
+        app.play(v, yt::start_time(&start));
         app.load(0, false);
     } else if !start.trim().is_empty() {
         app.tab = 2;
@@ -2272,6 +2307,7 @@ fn run(config: Config, may_login: bool, start: String) -> io::Result<()> {
                 app.carry = carry;
             } else {
                 app.view = View::List;
+                app.stopped.put(&video.id, p.clock());
                 // only an HTTP answer is YouTube refusing; a lookup, TLS or
                 // connection failure is the network between here and it
                 let head = if why.is_empty() || player::server_refused(&why) {
@@ -2422,6 +2458,7 @@ fn run(config: Config, may_login: bool, start: String) -> io::Result<()> {
     underlay::kitty::delete_all(&mut out);
     let _ = stdout.write_all(&out).and_then(|()| stdout.flush());
     drop(stdout);
+    app.leave();
     app.playing = None;
     app.config.volume = app.muted_from.unwrap_or(app.config.volume);
     app.config.save();
