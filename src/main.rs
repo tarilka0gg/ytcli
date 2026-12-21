@@ -97,6 +97,12 @@ enum View {
     Player,
 }
 
+#[derive(Clone, Copy, Default)]
+struct Carry {
+    paused: bool,
+    listening: bool,
+}
+
 /// What a click on part of the screen means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hit {
@@ -125,6 +131,9 @@ struct App {
     rx: Receiver<Msg>,
     playing: Option<(Video, Playback)>,
     resolving: Option<(String, String)>,
+    /// How the video being fetched starts when `yt` went on by itself
+    /// (next, repeat, new URLs): paused, and as sound under the list.
+    carry: Carry,
     thumbs: thumbs::Thumbs,
     /// Where clicks land, as drawn last.
     hits: Vec<Area>,
@@ -421,6 +430,7 @@ impl App {
     /// `full`: the whole yt-dlp, JS challenge included, and no stored stream
     /// or player API answer (after YouTube refused one).
     fn play_with(&mut self, video: Video, at: f64, full: bool) {
+        self.carry = Carry::default();
         self.resolving = Some((video.id.clone(), video.title.clone()));
         let (tx, quality) = (self.tx.clone(), self.stream_quality());
         // resolved before and good for 10 more minutes at least: no yt-dlp
@@ -580,6 +590,19 @@ impl App {
                 self.resolving = None;
                 match result {
                     Ok(stream) => {
+                        // the video that plays already, fetched again (another
+                        // quality): from where it is now, paused and shown or
+                        // not as it is now
+                        let old = self.playing.as_ref().filter(|(v, _)| v.id == video.id).map(|(_, p)| (p.clock(), p.paused(), p.stream.height));
+                        let (at, carry) = match old {
+                            Some((clock, paused, _)) => (clock, Carry { paused, listening: self.view == View::List }),
+                            None => (at, self.carry),
+                        };
+                        if let Some((_, _, before)) = old {
+                            let now = stream.height;
+                            let same = if now == before { " (this video has no other here)" } else { "" };
+                            self.say(format!("quality: {now}p{same}"));
+                        }
                         self.playing = None;
                         let quality = self.stream_quality();
                         if stream.expires().is_some() && !self.streams.iter().any(|(id, q, _)| *id == video.id && *q == quality) {
@@ -595,11 +618,14 @@ impl App {
                         if self.segments.0 != video.id {
                             self.fetch_segments(&video.id);
                         }
-                        match Playback::start(*stream, at, self.config.volume, true) {
-                            Ok(p) => {
+                        match Playback::start(*stream, at, self.config.volume, !carry.listening) {
+                            Ok(mut p) => {
+                                p.set_paused(carry.paused);
                                 self.playing = Some((video, p));
                                 self.last_frame = None;
-                                self.view = View::Player;
+                                if !carry.listening {
+                                    self.view = View::Player;
+                                }
                             }
                             Err(e) => self.say(e),
                         }
@@ -609,6 +635,10 @@ impl App {
                         // status line has moved on
                         let logged = log_error(&video.id, &e);
                         self.say(if logged { format!("{e}  (all of it: ~/.cache/ytcli/errors.log)") } else { e });
+                        // no picture to stay on
+                        if self.playing.is_none() {
+                            self.view = View::List;
+                        }
                     }
                 }
             }
@@ -1046,7 +1076,9 @@ impl App {
 
     /// `n` / `p`: the next or previous video of the list it was played from.
     fn step_video(&mut self, forward: bool) {
-        let Some(id) = self.playing.as_ref().map(|(v, _)| v.id.clone()) else { return };
+        // pressed again while the last one is still loading: one further
+        let loading = self.resolving.as_ref().map(|(id, _)| id.clone());
+        let Some(id) = loading.or_else(|| self.playing.as_ref().map(|(v, _)| v.id.clone())) else { return };
         match self.neighbour(&id, forward) {
             Some(v) => {
                 self.say(format!("{}: {}", if forward { "next" } else { "previous" }, v.title));
@@ -1141,12 +1173,22 @@ impl App {
     fn finished(&mut self) {
         let Some((video, _)) = self.playing.take() else { return };
         self.last_frame = None;
+        // another video was already asked for: that one comes, not the next
+        if self.resolving.is_some() {
+            return;
+        }
+        // somebody browsing while the sound plays stays in the list
+        let carry = Carry { paused: false, listening: self.view == View::List };
         match self.config.at_end {
-            config::AtEnd::Repeat => self.play(video, 0.0),
+            config::AtEnd::Repeat => {
+                self.play(video, 0.0);
+                self.carry = carry;
+            }
             config::AtEnd::Next => match self.next_after(&video.id) {
                 Some(next) => {
                     self.say(format!("next: {}", next.title));
                     self.play(next, 0.0);
+                    self.carry = carry;
                 }
                 None => {
                     self.view = View::List;
@@ -2086,6 +2128,7 @@ fn run(config: Config, may_login: bool, start: String) -> io::Result<()> {
         rx,
         playing: None,
         resolving: None,
+        carry: Carry::default(),
         thumbs: thumb_cache,
         visible: HashSet::new(),
         hits: Vec::new(),
@@ -2219,9 +2262,11 @@ fn run(config: Config, may_login: bool, start: String) -> io::Result<()> {
             let why = p.last_error();
             if tries <= 4 {
                 let at = p.clock();
+                let carry = Carry { paused: p.paused(), listening: app.view == View::List };
                 drop(p);
                 app.say(format!("YouTube refused the stream, getting a new one ({tries}/4)…"));
                 app.play_with(video, at, tries >= 3);
+                app.carry = carry;
             } else {
                 app.view = View::List;
                 // only an HTTP answer is YouTube refusing; a lookup, TLS or
