@@ -129,8 +129,14 @@ pub fn private_dir() -> PathBuf {
 /// YouTube cookies of the default container in one profile. The database is
 /// copied first (with its WAL) because the browser keeps it locked.
 fn read_profile(profile: &Path) -> Option<Vec<Cookie>> {
-    let tmp = private_dir().join(format!("ytcli-cookies-{}", std::process::id()));
-    let _ = fs::create_dir(&tmp);
+    static READS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = private_dir().join(format!("ytcli-cookies-{}-{n}", std::process::id()));
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        // the fallback folder is /tmp: nobody else may look in
+        let _ = fs::DirBuilder::new().mode(0o700).create(&tmp);
+    }
     let result = (|| {
         let db = tmp.join("cookies.sqlite");
         fs::copy(profile.join("cookies.sqlite"), &db).ok()?;
@@ -194,29 +200,35 @@ fn read_netscape(path: &Path) -> Option<Vec<Cookie>> {
 
 /// The signed-in jar: an explicit profile or cookie file, else
 /// `~/.config/ytcli/cookies.txt`, else the most recently used browser profile
-/// that is signed in to YouTube.
-pub fn load(explicit: Option<&Path>, config_dir: &Path) -> Option<Jar> {
+/// that is signed in to YouTube. Without one, the reason.
+pub fn load(explicit: Option<&Path>, config_dir: &Path) -> Result<Jar, String> {
     if let Some(path) = explicit {
         let cookies = if path.is_dir() {
             read_profile(path)
         } else {
             read_netscape(path)
-        }?;
-        return Some(Jar {
+        };
+        let cookies = cookies
+            .filter(|c| !c.is_empty())
+            .ok_or_else(|| format!("no YouTube cookies could be read from {}", path.display()))?;
+        return Ok(Jar {
             cookies,
             source: path.display().to_string(),
         });
     }
     let txt = config_dir.join("cookies.txt");
     if let Some(cookies) = read_netscape(&txt) {
-        return Some(Jar {
+        return Ok(Jar {
             cookies,
             source: txt.display().to_string(),
         });
     }
     let mut best: Option<(std::time::SystemTime, Jar)> = None;
-    for profile in profiles() {
-        let Some(cookies) = read_profile(&profile) else {
+    let found = profiles();
+    let mut unreadable = Vec::new();
+    for profile in &found {
+        let Some(cookies) = read_profile(profile) else {
+            unreadable.push(profile.display().to_string());
             continue;
         };
         let jar = Jar {
@@ -233,7 +245,15 @@ pub fn load(explicit: Option<&Path>, config_dir: &Path) -> Option<Jar> {
             best = Some((used, jar));
         }
     }
-    best.map(|(_, jar)| jar)
+    best.map(|(_, jar)| jar).ok_or_else(|| {
+        if found.is_empty() {
+            "no Firefox, Zen, LibreWolf, Floorp or Waterfox profile found".into()
+        } else if unreadable.is_empty() {
+            "no browser profile is signed in to YouTube".into()
+        } else {
+            format!("the cookies of {} cannot be read", unreadable.join(", "))
+        }
+    })
 }
 
 #[cfg(test)]

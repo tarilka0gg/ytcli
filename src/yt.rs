@@ -3,7 +3,9 @@
 use crate::cookies::Jar;
 use serde_json::{Value, json};
 use std::io::Read;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const ORIGIN: &str = "https://www.youtube.com";
 const CLIENT_VERSION: &str = "2.20251201.00.00";
@@ -54,23 +56,82 @@ pub struct Page {
     pub logged_in: bool,
 }
 
+/// Reads the login again, as at start.
+type Reload = dyn Fn() -> Option<Jar> + Send + Sync;
+
 #[derive(Clone)]
 pub struct Client {
     agent: ureq::Agent,
-    jar: Option<Jar>,
+    /// Shared by the clones: a login read again serves every thread.
+    jar: Arc<Mutex<Login>>,
+    reload: Arc<Reload>,
+    /// The last list was answered as to somebody signed out.
+    refused: Arc<AtomicBool>,
+    origin: String,
     /// Which Google account of the browser login (X-Goog-AuthUser).
     account: u32,
 }
 
+#[derive(Default)]
+struct Login {
+    jar: Option<Arc<Jar>>,
+    read_at: Option<Instant>,
+}
+
+/// The login is not read again more often than this.
+const REREAD_AFTER: Duration = Duration::from_secs(10);
+
+/// What to say when YouTube takes the login from `source` for nobody's, and
+/// what helps.
+pub fn refused_text(source: &str) -> String {
+    if source.ends_with("cookies.txt") {
+        format!("YouTube did not accept the login in {source} (exported cookies expire). Export it again, or delete the file to use the browser's login; then press r")
+    } else {
+        format!("YouTube did not accept the login from {source}. Sign in to youtube.com in that browser again, then press r")
+    }
+}
+
 impl Client {
-    pub fn new(jar: Option<Jar>) -> Client {
+    pub fn new(jar: Option<Jar>, reload: impl Fn() -> Option<Jar> + Send + Sync + 'static) -> Client {
         let agent = ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(10)))
             .timeout_global(Some(Duration::from_secs(30)))
             .user_agent(USER_AGENT)
             .build()
             .new_agent();
-        Client { agent, jar, account: 0 }
+        Client {
+            agent,
+            jar: Arc::new(Mutex::new(Login { jar: jar.map(Arc::new), read_at: None })),
+            reload: Arc::new(reload),
+            refused: Arc::default(),
+            origin: ORIGIN.to_string(),
+            account: 0,
+        }
+    }
+
+    /// Whether the last list was answered as to somebody signed out.
+    pub fn refused(&self) -> bool {
+        self.refused.load(Ordering::Relaxed)
+    }
+
+    fn login(&self) -> std::sync::MutexGuard<'_, Login> {
+        self.jar.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Read the login again (a browser renews its cookies while we run, and
+    /// somebody may have signed in meanwhile). True when it changed.
+    pub fn reread(&self) -> bool {
+        let mut login = self.login();
+        if login.read_at.is_some_and(|t| t.elapsed() < REREAD_AFTER) {
+            return false;
+        }
+        login.read_at = Some(Instant::now());
+        let Some(new) = (self.reload)() else { return false };
+        if login.jar.as_ref().is_some_and(|old| old.header() == new.header()) {
+            return false;
+        }
+        login.jar = Some(Arc::new(new));
+        true
     }
 
     pub fn set_account(&mut self, slot: u32) {
@@ -83,28 +144,35 @@ impl Client {
 
     /// The Google accounts of the browser login: (slot, name, channel line).
     /// Slots that answer nothing are skipped.
-    pub fn accounts(&self) -> Vec<Account> {
+    pub fn accounts(&self) -> Result<Vec<Account>, String> {
         let slots: Vec<_> = (0..6u32)
             .map(|slot| {
                 let mut c = self.clone();
                 c.account = slot;
                 std::thread::spawn(move || {
-                    let v = c.post("account/accounts_list", json!({})).ok()?;
+                    let v = c.send("account/accounts_list", &json!({}))?.1?;
                     let mut found = None;
                     find_account(&v, &mut found);
-                    found.map(|(name, line)| Account { slot, name, line })
+                    Ok::<_, String>(found.map(|(name, line)| Account { slot, name, line }))
                 })
             })
             .collect();
-        slots.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
+        let answers: Vec<_> = slots.into_iter().filter_map(|h| h.join().ok()).collect();
+        let failed = answers.iter().find_map(|a| a.as_ref().err().cloned());
+        let found: Vec<Account> = answers.into_iter().filter_map(|a| a.ok().flatten()).collect();
+        // no answer at all is the network's doing, not the login's
+        match failed {
+            Some(e) if found.is_empty() => Err(e),
+            _ => Ok(found),
+        }
     }
 
-    pub fn jar(&self) -> Option<&Jar> {
-        self.jar.as_ref()
+    pub fn jar(&self) -> Option<Arc<Jar>> {
+        self.login().jar.clone()
     }
 
     fn auth(&self) -> Option<(String, String)> {
-        let jar = self.jar.as_ref()?;
+        let jar = self.jar()?;
         let sapisid = jar.get("SAPISID").or(jar.get("__Secure-3PAPISID"))?;
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -113,11 +181,33 @@ impl Client {
         Some((format!("SAPISIDHASH {ts}_{hash}"), jar.header()))
     }
 
-    fn post(&self, endpoint: &str, mut body: Value) -> Result<Value, String> {
+    /// [`Client::send`] for a list: a signed-out answer to a login is asked
+    /// once more with the login read again.
+    fn post(&self, endpoint: &str, body: Value) -> Result<Value, String> {
+        let signed = self.jar().is_some();
+        let refused = |status: u16, v: &Result<Value, String>| {
+            status == 401 || v.as_ref().is_ok_and(|v| logged_in_said(v) == Some(false))
+        };
+        let (mut status, mut value) = self.send(endpoint, &body)?;
+        if signed && refused(status, &value) && self.reread() {
+            (status, value) = self.send(endpoint, &body)?;
+        }
+        if signed {
+            self.refused.store(refused(status, &value), Ordering::Relaxed);
+            if status == 401 {
+                return Err(refused_text(&self.jar().map_or_else(String::new, |j| j.source.clone())));
+            }
+        }
+        value
+    }
+
+    /// The HTTP status and what came with it; Err when nothing came.
+    fn send(&self, endpoint: &str, body: &Value) -> Result<(u16, Result<Value, String>), String> {
+        let mut body = body.clone();
         body["context"] = json!({
             "client": { "clientName": "WEB", "clientVersion": CLIENT_VERSION, "hl": "en" }
         });
-        let url = format!("{ORIGIN}/youtubei/v1/{endpoint}?prettyPrint=false");
+        let url = format!("{}/youtubei/v1/{endpoint}?prettyPrint=false", self.origin);
         let mut req = self
             .agent
             .post(&url)
@@ -146,9 +236,9 @@ impl Client {
             .read_to_end(&mut bytes)
             .map_err(|_| "Could not read the YouTube response".to_string())?;
         if !(200..300).contains(&status) {
-            return Err(format!("YouTube answered HTTP {status}"));
+            return Ok((status, Err(format!("YouTube answered HTTP {status}"))));
         }
-        serde_json::from_slice(&bytes).map_err(|_| "YouTube sent something unreadable".into())
+        Ok((status, serde_json::from_slice(&bytes).map_err(|_| "YouTube sent something unreadable".into())))
     }
 
     /// One page of `feed`; pass the previous page's `next` to continue.
@@ -179,6 +269,10 @@ impl Client {
         // a page holds a few dozen; a hundred pages is far past any account
         for _ in 0..100 {
             let value = self.post("browse", body)?;
+            // signed out, this page is empty: not "no subscriptions"
+            if self.refused() {
+                return Err(refused_text(&self.jar().map_or_else(String::new, |j| j.source.clone())));
+            }
             let mut next = None;
             collect_channels(&value, &mut list, &mut next);
             match next {
@@ -295,12 +389,18 @@ pub fn parse_page(value: &Value) -> Page {
 }
 
 fn logged_in(value: &Value) -> bool {
+    logged_in_said(value) == Some(true)
+}
+
+/// What the answer says about being signed in, when it says anything.
+fn logged_in_said(value: &Value) -> Option<bool> {
     value["responseContext"]["serviceTrackingParams"]
         .as_array()
         .into_iter()
         .flatten()
         .flat_map(|s| s["params"].as_array().into_iter().flatten())
-        .any(|p| p["key"] == "logged_in" && p["value"] == "1")
+        .find(|p| p["key"] == "logged_in")
+        .map(|p| p["value"] == "1")
 }
 
 /// Text from `{simpleText}`, `{runs: [{text}]}` or `{content}`.
@@ -519,6 +619,78 @@ mod tests {
             more("SECTIONS")
         ]});
         assert_eq!(parse_page(&v).next.as_deref(), Some("ITEMS"));
+    }
+
+    fn jar(sapisid: &str) -> Jar {
+        Jar {
+            cookies: vec![crate::cookies::Cookie {
+                host: ".youtube.com".into(),
+                name: "SAPISID".into(),
+                value: sapisid.into(),
+                path: "/".into(),
+                secure: true,
+                expiry: 0,
+            }],
+            source: "/home/x/profile".into(),
+        }
+    }
+
+    /// A stand-in YouTube: signed in only for requests carrying `good`.
+    fn server(good: &'static str) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut ok, mut len) = (false, 0);
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let line = line.trim().to_ascii_lowercase();
+                    if line.is_empty() {
+                        break;
+                    }
+                    ok |= line.starts_with("cookie:") && line.contains(good);
+                    if let Some(v) = line.strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; len];
+                std::io::Read::read_exact(&mut reader, &mut body).unwrap();
+                let v = json!({"responseContext": {"serviceTrackingParams": [{"params": [{"key": "logged_in", "value": if ok { "1" } else { "0" }}]}]}}).to_string();
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{v}", v.len());
+            }
+        });
+        origin
+    }
+
+    #[test]
+    fn a_renewed_login_is_read_again() {
+        let mut c = Client::new(Some(jar("old")), || Some(jar("new")));
+        c.origin = server("sapisid=new");
+        assert!(c.page(&Feed::Home, None).unwrap().logged_in);
+        assert!(!c.refused());
+        assert_eq!(c.jar().unwrap().get("SAPISID"), Some("new"));
+    }
+
+    #[test]
+    fn a_refused_login_is_named_and_is_not_an_empty_subscription_list() {
+        let mut c = Client::new(Some(jar("old")), || Some(jar("old")));
+        c.origin = server("sapisid=other");
+        assert!(!c.page(&Feed::History, None).unwrap().logged_in);
+        assert!(c.refused());
+        let why = c.channels().unwrap_err();
+        assert!(why.contains("did not accept") && why.contains("/home/x/profile"), "{why}");
+    }
+
+    #[test]
+    fn no_network_is_not_a_refused_login() {
+        let mut c = Client::new(Some(jar("a")), || None);
+        // nothing listens on port 1
+        c.origin = "http://127.0.0.1:1".into();
+        assert!(c.accounts().unwrap_err().contains("unreachable"));
     }
 
     #[test]

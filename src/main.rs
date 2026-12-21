@@ -51,7 +51,7 @@ enum Msg {
         more: bool,
         page: Result<Page, String>,
     },
-    Accounts(Vec<Account>),
+    Accounts(Result<Vec<Account>, String>),
     Channels(Result<Vec<Channel>, String>),
     Resolved {
         video: Video,
@@ -163,8 +163,12 @@ struct App {
     /// Account picker: None closed, Some(empty) loading.
     accounts: Option<Vec<Account>>,
     account_sel: usize,
-    /// The account list came back empty: YouTube refused the login.
-    accounts_refused: bool,
+    /// Why the account list came back empty.
+    accounts_error: Option<String>,
+    /// Why there is no login.
+    login_missing: String,
+    /// Not `--no-login`.
+    may_login: bool,
     account_name: Option<String>,
     status: Option<(String, Instant)>,
     cell: (u16, u16),
@@ -281,10 +285,9 @@ impl App {
             return;
         }
         let needs_login = matches!(t.feed, Feed::Subscriptions | Feed::History | Feed::Later);
-        if needs_login && self.client.jar().is_none() {
-            t.error = Some(
-                "Not signed in. Sign in to YouTube in Firefox or Zen, or put a cookies.txt in ~/.config/ytcli/".into(),
-            );
+        // signed in since the start? read the browser's cookies again
+        if needs_login && self.client.jar().is_none() && !(self.may_login && self.client.reread()) {
+            t.error = Some(not_signed_in(&self.login_missing));
             t.loaded = true;
             self.dirty = true;
             return;
@@ -309,8 +312,8 @@ impl App {
         if self.channels_loading || self.channels_loaded {
             return;
         }
-        if self.client.jar().is_none() {
-            self.channels_error = Some("Not signed in. Sign in to YouTube in Firefox or Zen, or put a cookies.txt in ~/.config/ytcli/".into());
+        if self.client.jar().is_none() && !(self.may_login && self.client.reread()) {
+            self.channels_error = Some(not_signed_in(&self.login_missing));
             self.channels_loaded = true;
             return;
         }
@@ -429,7 +432,7 @@ impl App {
             self.dirty = true;
             return;
         }
-        let jar = self.client.jar().cloned();
+        let jar = self.client.jar();
         let cookie_file = self.cookie_file.clone();
         std::thread::spawn(move || {
             // YouTube's player API first (one request, no Python); yt-dlp
@@ -463,6 +466,8 @@ impl App {
             {
                 result = player::resolve(&video.id, quality, Some(&path), true);
                 note("yt-dlp signed in", &result);
+                // login cookies: no longer than yt-dlp needs them
+                let _ = std::fs::remove_file(&path);
             }
             let result = result.map_err(|e| if why.is_empty() { e } else { why.join("  ·  ") });
             let _ = tx.send(Msg::Resolved { video, at, result: result.map(Box::new) });
@@ -495,12 +500,18 @@ impl App {
                         }
                         t.next = p.next;
                         t.dry = t.videos.len() == before;
+                        // a search answers the same signed in or not
+                        let refused = !p.logged_in && !matches!(t.feed, Feed::Search(_)) && self.client.refused();
+                        let source = self.client.jar().map(|j| j.source.clone());
                         if t.videos.is_empty() {
-                            t.error = Some(if !p.logged_in && self.client.jar().is_some() {
-                                "YouTube did not accept the browser login (signed out there?)".into()
-                            } else {
-                                "Nothing here".into()
+                            t.error = Some(match &source {
+                                Some(source) if refused => yt::refused_text(source),
+                                None if t.feed == Feed::Home => format!("Home needs a sign-in; / searches without one. {}", not_signed_in(&self.login_missing)),
+                                _ => "Nothing here".into(),
                             });
+                        } else if refused && let Some(source) = &source {
+                            // some list anyway (not the account's): say so
+                            self.say(yt::refused_text(source));
                         }
                     }
                     Err(e) => {
@@ -537,7 +548,11 @@ impl App {
                     Err(e) => self.channels_error = Some(e),
                 }
             }
-            Msg::Accounts(list) => {
+            Msg::Accounts(result) => {
+                let (list, error) = match result {
+                    Ok(list) => (list, None),
+                    Err(e) => (Vec::new(), Some(e)),
+                };
                 if let Some(a) = list.iter().find(|a| a.slot == self.client.account()) {
                     self.account_name = Some(a.name.clone());
                 }
@@ -545,7 +560,8 @@ impl App {
                     if list.is_empty() {
                         // keep the menu open and say why: closing at once
                         // looked like a flicker
-                        self.accounts_refused = true;
+                        let source = self.client.jar().map_or_else(String::new, |j| j.source.clone());
+                        self.accounts_error = Some(error.unwrap_or_else(|| yt::refused_text(&source)));
                     } else {
                         self.account_sel = list.iter().position(|a| a.slot == self.client.account()).unwrap_or(0);
                         self.accounts = Some(list);
@@ -919,7 +935,7 @@ impl App {
             return;
         }
         self.accounts = Some(Vec::new());
-        self.accounts_refused = false;
+        self.accounts_error = None;
         self.fetch_accounts();
     }
 
@@ -1221,6 +1237,7 @@ impl App {
                     .find(|b| src.contains(b))
                     .unwrap_or("cookies.txt");
                 match &self.account_name {
+                    _ if self.client.refused() => format!("○ login refused · {from}"),
                     Some(name) => format!("● {name} · {from}  (a: account)"),
                     None => format!("● signed in · {from}  (a: account)"),
                 }
@@ -1559,19 +1576,19 @@ impl App {
         }
         if let Some(list) = &self.accounts {
             let w = 50.min(cols.saturating_sub(4));
-            let refused = list.is_empty() && self.accounts_refused;
-            let h = if refused { 7 } else { list.len().max(1) + 4 };
+            let refused = self.accounts_error.as_deref().filter(|_| list.is_empty());
+            let why = wrap(refused.unwrap_or_default(), w.saturating_sub(4), 8);
+            let h = if refused.is_some() { why.len() + 4 } else { list.len().max(1) + 4 };
             let (x, y) = ((cols - w) / 2 + 1, (rows.saturating_sub(h)) / 2 + 1);
             let line = |out: &mut Vec<u8>, r: usize, text: &str, style: &str| {
                 let _ = write!(out, "\x1b[{};{x}H{SELECT_BG}{style}{}\x1b[0m", y + r, fit(text, w));
             };
             line(out, 0, "", "");
             line(out, 1, "  Google account (enter: use · esc: close)", "\x1b[1m");
-            if refused {
-                let from = self.client.jar().map_or(String::new(), |j| j.source.clone());
-                line(out, 2, "  YouTube did not accept this login.", "");
-                line(out, 3, &format!("  from {from}"), DIM);
-                line(out, 4, "  Sign in again there (a copied login expires).", DIM);
+            if refused.is_some() {
+                for (i, text) in why.iter().enumerate() {
+                    line(out, 2 + i, &format!("  {text}"), "");
+                }
             } else if list.is_empty() {
                 line(out, 2, "  loading…", DIM);
             }
@@ -2002,14 +2019,24 @@ fn main() {
         eprintln!("yt: needs a terminal");
         std::process::exit(2);
     }
-    let jar = if no_login { None } else { cookies::load(config.cookies.as_deref(), &config::dir()) };
-    if let Err(e) = run(config, jar, words.join(" ")) {
+    if let Err(e) = run(config, !no_login, words.join(" ")) {
         eprintln!("yt: {e}");
         std::process::exit(1);
     }
 }
 
-fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<()> {
+fn not_signed_in(why: &str) -> String {
+    format!("Not signed in: {why}. Sign in to YouTube in Firefox or Zen (or put a cookies.txt in ~/.config/ytcli/), then press r")
+}
+
+fn run(config: Config, may_login: bool, start: String) -> io::Result<()> {
+    let explicit = config.cookies.clone();
+    let reload = move || if may_login { cookies::load(explicit.as_deref(), &config::dir()).ok() } else { None };
+    let (jar, login_missing) = match cookies::load(config.cookies.as_deref(), &config::dir()) {
+        _ if !may_login => (None, "--no-login".to_string()),
+        Ok(jar) => (Some(jar), String::new()),
+        Err(why) => (None, why),
+    };
     let saved = term::saved_mode()?;
     std::panic::set_hook(Box::new(move |info| {
         let _ = io::stdout().write_all(termio::MOUSE_OFF);
@@ -2034,11 +2061,9 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
         _ => caps.transfer,
     };
     let (tx, rx) = channel();
-    let cookie_file = jar
-        .as_ref()
-        .map(|_| cookies::private_dir().join(format!("ytcli-{}.cookies", std::process::id())));
+    let cookie_file = Some(cookies::private_dir().join(format!("ytcli-{}.cookies", std::process::id())));
     let size = term::size()?;
-    let mut client = Client::new(jar);
+    let mut client = Client::new(jar, reload);
     client.set_account(config.account);
     let thumb_cache = thumbs::Thumbs::new(&client);
     let mut app = App {
@@ -2082,7 +2107,9 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
         want_more: None,
         accounts: None,
         account_sel: 0,
-        accounts_refused: false,
+        accounts_error: None,
+        login_missing,
+        may_login,
         account_name: None,
         status: None,
         cell: std::env::var("YT_CELL").ok().and_then(|v| { let (a, b) = v.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).or(caps.cell).or(size.cell).unwrap_or((8, 16)),
@@ -2131,7 +2158,7 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
     }
     app.fetch_accounts();
     if app.client.jar().is_none() && !app.tabs.is_empty() {
-        app.say("not signed in: no Firefox/Zen profile with a YouTube login found");
+        app.say(not_signed_in(&app.login_missing.clone()));
     }
 
     let mut stdout = io::stdout().lock();
