@@ -808,24 +808,35 @@ impl Playback {
         let mut config: StreamConfig = default.into();
         config.buffer_size = buffer;
         let rate = config.sample_rate;
-        let (prod, cons) = HeapRb::<f32>::new(rate as usize * 2 * 2).split();
-        let shared = Arc::new(Shared {
-            epoch: Instant::now(),
-            rate,
-            generation: AtomicU64::new(1),
-            seen: AtomicU64::new(0),
-            base: AtomicU64::new(at.to_bits()),
-            paused: AtomicBool::new(false),
-            frozen: AtomicU64::new(at.to_bits()),
-            volume: AtomicU32::new(volume.to_bits()),
-            ended: AtomicBool::new(false),
-            silent_ends: AtomicU32::new(0),
-            heard_any: AtomicBool::new(false),
-            last_error: Mutex::new(String::new()),
-            starved: AtomicBool::new(true),
-            record: Mutex::new(Record { before: 0, real: 0, play_at: u64::MAX }),
-        });
-        let output = open_output(cons, Arc::clone(&shared), device, config, format)?;
+        let open = |config: StreamConfig| {
+            let (prod, cons) = HeapRb::<f32>::new(rate as usize * 2 * 2).split();
+            let shared = Arc::new(Shared {
+                epoch: Instant::now(),
+                rate,
+                generation: AtomicU64::new(1),
+                seen: AtomicU64::new(0),
+                base: AtomicU64::new(at.to_bits()),
+                paused: AtomicBool::new(false),
+                frozen: AtomicU64::new(at.to_bits()),
+                volume: AtomicU32::new(volume.to_bits()),
+                ended: AtomicBool::new(false),
+                silent_ends: AtomicU32::new(0),
+                heard_any: AtomicBool::new(false),
+                last_error: Mutex::new(String::new()),
+                starved: AtomicBool::new(true),
+                record: Mutex::new(Record { before: 0, real: 0, play_at: u64::MAX }),
+            });
+            open_output(cons, Arc::clone(&shared), device.clone(), config, format).map(|output| (output, prod, shared))
+        };
+        // some ALSA setups report one range and refuse a period outside
+        // another: then the device's own period rather than no playback
+        let (output, prod, shared) = match open(config) {
+            Err(_) if config.buffer_size != cpal::BufferSize::Default => {
+                config.buffer_size = cpal::BufferSize::Default;
+                open(config)?
+            }
+            opened => opened?,
+        };
         let prod = Arc::new(Mutex::new(prod));
         let audio = audio_decoder(&stream, at, Arc::clone(&shared), Arc::clone(&prod), 1);
         if audio.is_none() {
