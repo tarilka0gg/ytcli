@@ -2026,6 +2026,9 @@ fn main() {
 }
 
 fn not_signed_in(why: &str) -> String {
+    if why == "--no-login" {
+        return "Not signed in (started with --no-login)".into();
+    }
     format!("Not signed in: {why}. Sign in to YouTube in Firefox or Zen (or put a cookies.txt in ~/.config/ytcli/), then press r")
 }
 
@@ -2166,7 +2169,9 @@ fn run(config: Config, may_login: bool, start: String) -> io::Result<()> {
     let mut last_second = u64::MAX;
     let mut last_view = app.view;
     while !app.quit && !STOP.load(std::sync::atomic::Ordering::Relaxed) {
-        let size = term::size()?;
+        // a terminal that is gone (closed, hung up) ends the loop like `q`:
+        // the settings are still saved and the login file removed
+        let Ok(size) = term::size() else { break };
         if size != last_size {
             last_size = size;
             // a font made larger or smaller changes the cells, not only
@@ -2333,9 +2338,8 @@ fn run(config: Config, may_login: bool, start: String) -> io::Result<()> {
                 }
             }
         }
-        if !out.is_empty() {
-            stdout.write_all(&out)?;
-            stdout.flush()?;
+        if !out.is_empty() && stdout.write_all(&out).and_then(|()| stdout.flush()).is_err() {
+            break;
         }
         for e in input.events(wait) {
             app.event(e);
@@ -2343,8 +2347,7 @@ fn run(config: Config, may_login: bool, start: String) -> io::Result<()> {
     }
     let mut out = termio::MOUSE_OFF.to_vec();
     underlay::kitty::delete_all(&mut out);
-    stdout.write_all(&out)?;
-    stdout.flush()?;
+    let _ = stdout.write_all(&out).and_then(|()| stdout.flush());
     drop(stdout);
     app.playing = None;
     app.config.volume = app.muted_from.unwrap_or(app.config.volume);
