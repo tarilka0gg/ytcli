@@ -339,6 +339,15 @@ fn collect(v: &Value, page: &mut Page) {
                 }
                 return;
             }
+            // the newer form (playlists such as Watch later): without it the
+            // list ends after its first 100 videos. The first one is the
+            // list's own; a later one brings further sections
+            if let Some(c) = map.get("continuationItemViewModel") {
+                if page.next.is_none() {
+                    page.next = c["continuationCommand"]["innertubeCommand"]["continuationCommand"]["token"].as_str().map(String::from);
+                }
+                return;
+            }
             for (key, child) in map {
                 // shorts are vertical clips; side panels repeat items
                 if key == "shortsLockupViewModel" || key == "reelShelfRenderer" {
@@ -497,6 +506,19 @@ mod tests {
         assert_eq!(page.videos[1].channel, "Lofi Girl");
         assert_eq!(page.videos[1].duration, "1:05:48");
         assert_eq!(page.videos[1].info, "104K views · 16 hours ago");
+    }
+
+    #[test]
+    fn view_model_continuation_takes_the_lists_own() {
+        let more = |t: &str| json!({"continuationItemViewModel": {"continuationCommand": {"innertubeCommand": {"continuationCommand": {"token": t}}}}});
+        let v = json!({"contents": [
+            {"itemSectionRenderer": {"contents": [
+                {"lockupViewModel": {"contentId": "w_CN3A8yJNE", "contentType": "LOCKUP_CONTENT_TYPE_VIDEO"}},
+                more("ITEMS")
+            ]}},
+            more("SECTIONS")
+        ]});
+        assert_eq!(parse_page(&v).next.as_deref(), Some("ITEMS"));
     }
 
     #[test]

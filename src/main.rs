@@ -71,6 +71,8 @@ struct Tab {
     loading: bool,
     loaded: bool,
     error: Option<String>,
+    /// The last further page added nothing: ask again only on a key.
+    dry: bool,
 }
 
 impl Tab {
@@ -84,6 +86,7 @@ impl Tab {
             loading: false,
             loaded: false,
             error: None,
+            dry: false,
         }
     }
 }
@@ -155,6 +158,8 @@ struct App {
     /// Grid pictures, each sent to the terminal once.
     tiles: Option<tiles::Tiles>,
     grid_cols: usize,
+    /// A list drawn does not fill its screen and has a further page.
+    want_more: Option<usize>,
     /// Account picker: None closed, Some(empty) loading.
     accounts: Option<Vec<Account>>,
     account_sel: usize,
@@ -478,6 +483,7 @@ impl App {
                 match page {
                     Ok(p) => {
                         t.error = None;
+                        let before = if more { t.videos.len() } else { 0 };
                         if more {
                             let have: std::collections::HashSet<String> =
                                 t.videos.iter().map(|v| v.id.clone()).collect();
@@ -488,6 +494,7 @@ impl App {
                             t.scroll = 0;
                         }
                         t.next = p.next;
+                        t.dry = t.videos.len() == before;
                         if t.videos.is_empty() {
                             t.error = Some(if !p.logged_in && self.client.jar().is_some() {
                                 "YouTube did not accept the browser login (signed out there?)".into()
@@ -496,7 +503,16 @@ impl App {
                             });
                         }
                     }
-                    Err(e) => t.error = Some(e),
+                    Err(e) => {
+                        // a list on screen hides `error`: a further page that
+                        // failed must be said, or it just ends there
+                        t.dry = true;
+                        let shown = !t.videos.is_empty();
+                        t.error = Some(e.clone());
+                        if more && shown {
+                            self.say(format!("no more videos: {e} (move down to try again)"));
+                        }
+                    }
                 }
                 // a channel's list: its first screen of pictures ahead
                 let ahead = if tab < TAB_NAMES.len() { usize::MAX } else { PREFETCH_PICTURES };
@@ -1349,6 +1365,9 @@ impl App {
         // the next screen too, so scrolling finds them ready
         let ahead: Vec<String> = t.videos.iter().skip(first).take(ncols * (vis_rows + drawn_rows)).map(|v| v.id.clone()).collect();
         let (selected, loading_more) = (t.selected, t.loading && !t.videos.is_empty());
+        if t.videos.len() < first + ncols * drawn_rows && !t.loading && !t.dry && t.next.is_some() {
+            self.want_more = Some(at);
+        }
         self.thumbs.want(ahead.iter().map(String::as_str), true);
         if let Some(t) = &mut self.tiles {
             t.begin();
@@ -1427,6 +1446,9 @@ impl App {
             t.scroll = t.selected + 1 - per_page;
         }
         let playing_id = self.playing.as_ref().map(|(v, _)| v.id.clone());
+        if t.videos.len() < t.scroll + per_page && !t.loading && !t.dry && t.next.is_some() {
+            self.want_more = Some(self.tab);
+        }
         if t.videos.is_empty() {
             let msg = if t.loading {
                 "loading…".to_string()
@@ -2057,6 +2079,7 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
         transfer,
         tiles: transfer.map(tiles::Tiles::new),
         grid_cols: 1,
+        want_more: None,
         accounts: None,
         account_sel: 0,
         accounts_refused: false,
@@ -2218,6 +2241,9 @@ fn run(config: Config, jar: Option<cookies::Jar>, start: String) -> io::Result<(
                     out.extend_from_slice(b"\x1b[?2026h");
                     app.draw_list(&mut out, size);
                     out.extend_from_slice(b"\x1b[?2026l");
+                    if let Some(tab) = app.want_more.take() {
+                        app.load(tab, true);
+                    }
                 }
             }
             View::Player => {
