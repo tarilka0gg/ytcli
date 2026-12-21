@@ -2058,7 +2058,10 @@ options:
   --update         install the newest release in place of this one
   -h, --help       this text
 
-needs yt-dlp and ffmpeg. Settings: ~/.config/ytcli/config";
+a link with a time (?t=90, &t=1m30s) starts there.
+
+needs yt-dlp and ffmpeg. Settings: ~/.config/ytcli/config
+(resume = on: a video left in the middle goes on from there next time)";
 
 /// Set by SIGHUP (the terminal closed) or SIGTERM: leave the main loop so the
 /// normal clean-up runs (decoders stopped, shared memory pictures unlinked).

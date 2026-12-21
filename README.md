@@ -89,7 +89,9 @@ pipx upgrade yt-dlp    # or yt-dlp -U for the standalone file
 
 ## Use
 
-`yt` opens Home. `yt lofi beats` opens a search, and `yt <link>` plays a video.
+`yt` opens Home. `yt lofi beats` opens a search, and `yt <link>` plays a video; a link with a time (`?t=90`, `&t=1m30s`) starts there.
+
+A video that stopped because of an error goes on from the same place when you play it again. With `resume = on` in the settings, so does every video you left in the middle, also after a restart.
 
 ### Keys
 
@@ -142,7 +144,8 @@ pipx upgrade yt-dlp    # or yt-dlp -U for the standalone file
 ## Settings
 
 `~/.config/ytcli/config` keeps volume, style, `at_end` (next, repeat or
-stop), quality, and `cookies =`, which
+stop), quality, `resume` (on or off; off by default, positions are kept in
+`~/.cache/ytcli/positions`), and `cookies =`, which
 points at a browser profile folder or a cookies.txt when the automatic choice
 is wrong. `yt --cookies PATH` does the same for one run and `--no-login`
 browses without your account. `YT_GRAPHICS=none|direct|zlib|shm` overrides
@@ -151,6 +154,8 @@ the terminal graphics detection and `YT_AUDIO_PERIOD` the audio period
 
 
 ## Troubleshooting
+
+If YouTube does not accept your login, the message names the file or browser profile it was read from: sign in to youtube.com there again (or re-export or delete `cookies.txt`) and press `r` in the list. A browser that renews its cookies while `yt` runs needs nothing: `yt` reads them again by itself.
 
 When a video does not play, the status line says why, and `~/.cache/ytcli/errors.log` keeps every reason in full: what YouTube answered `yt`, what `yt-dlp` said, and ffmpeg's error when a stream was refused.
 
