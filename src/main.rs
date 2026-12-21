@@ -167,6 +167,8 @@ struct App {
     /// Grid pictures, each sent to the terminal once.
     tiles: Option<tiles::Tiles>,
     grid_cols: usize,
+    /// Terminal rows, as of the last turn of the main loop.
+    rows: u16,
     /// A list drawn does not fill its screen and has a further page.
     want_more: Option<usize>,
     /// Account picker: None closed, Some(empty) loading.
@@ -260,6 +262,20 @@ fn clusters(s: &str) -> impl Iterator<Item = (&str, usize)> {
 
 fn columns(s: &str) -> usize {
     clusters(s).map(|c| c.1).sum()
+}
+
+/// The end of `s` that fits in `width` columns.
+fn tail(s: &str, width: usize) -> &str {
+    let mut over = columns(s).saturating_sub(width);
+    let mut from = 0;
+    for (piece, w) in clusters(s) {
+        if over == 0 {
+            break;
+        }
+        over = over.saturating_sub(w);
+        from += piece.len();
+    }
+    &s[from..]
 }
 
 /// `s` cut or padded to exactly `width` columns.
@@ -449,7 +465,7 @@ impl App {
     /// Searches under the search line: past ones holding what is typed.
     fn search_matches(&self) -> Vec<String> {
         let typed = self.input.as_deref().unwrap_or_default().trim().to_lowercase();
-        self.searches.iter().filter(|q| q.to_lowercase().contains(&typed)).take(8).cloned().collect()
+        self.searches.iter().filter(|q| q.to_lowercase().contains(&typed)).take(usize::from(self.rows.saturating_sub(3)).min(8)).cloned().collect()
     }
 
     fn search(&mut self, q: String) {
@@ -1276,7 +1292,10 @@ impl App {
 
     fn status_line(&self, cols: usize) -> String {
         if let Some(input) = &self.input {
-            return format!("\x1b[0m Search: {input}\x1b[7m \x1b[0m{}", " ".repeat(cols.saturating_sub(input.width() + 10)));
+            // the end of what is typed, where the line is too narrow for all
+            // of it: a wrapped line would scroll the screen
+            let input = tail(input, cols.saturating_sub(10));
+            return format!("\x1b[0m Search: {input}\x1b[7m \x1b[0m{}", " ".repeat(cols.saturating_sub(columns(input) + 10)));
         }
         let mut left = String::new();
         if let Some((_, title)) = &self.resolving {
@@ -1358,7 +1377,10 @@ impl App {
             }
             None => "○ not signed in".to_string(),
         };
-        let _ = write!(out, "\x1b[1;{}H{DIM}{account}\x1b[0m", cols.saturating_sub(account.width()));
+        // the tabs come first where there is no room for both
+        if cols + 2 >= usize::from(at) + account.width() {
+            let _ = write!(out, "\x1b[1;{}H{DIM}{account}\x1b[0m", cols.saturating_sub(account.width()));
+        }
         self.visible.clear();
         if self.tab == 1 && self.config.by_channel {
             if self.thumb_shown
@@ -2223,6 +2245,7 @@ fn run(config: Config, may_login: bool, start: String) -> io::Result<()> {
         transfer,
         tiles: transfer.map(tiles::Tiles::new),
         grid_cols: 1,
+        rows: size.rows,
         want_more: None,
         accounts: None,
         account_sel: 0,
@@ -2312,6 +2335,7 @@ fn run(config: Config, may_login: bool, start: String) -> io::Result<()> {
             app.channel_tab();
             app.dirty = true;
         }
+        app.rows = size.rows;
         app.skip_segment();
         let tick = app.playing.as_mut().map_or(player::Tick::Playing, |(_, p)| p.tick());
         // refusals count only in a row: sound from the new URLs clears them
@@ -2508,7 +2532,7 @@ fn run(config: Config, may_login: bool, start: String) -> io::Result<()> {
 
 #[cfg(test)]
 mod text_tests {
-    use super::{fit, wrap};
+    use super::{fit, tail, wrap};
     use unicode_width::UnicodeWidthStr;
 
     #[test]
@@ -2518,6 +2542,14 @@ mod text_tests {
         for width in 1..9 {
             assert!(fit(s, width).width() == width, "{width}: {:?}", fit(s, width));
         }
+    }
+
+    #[test]
+    fn a_long_search_shows_its_end() {
+        assert_eq!(tail("abcdef", 4), "cdef");
+        assert_eq!(tail("abc", 4), "abc");
+        assert_eq!(tail("日本語", 3), "語");
+        assert_eq!(tail("abc", 0), "");
     }
 
     #[test]
