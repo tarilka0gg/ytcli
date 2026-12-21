@@ -600,6 +600,8 @@ fn out_fps(stream: &Stream) -> f64 {
 
 /// Set once a hardware decoder failed to give a picture: skipped from then on.
 static VAAPI_BROKEN: AtomicBool = AtomicBool::new(false);
+/// The VA-API scaler would not give I420: NV12 is downloaded and split on the CPU.
+static VAAPI_NO_I420: AtomicBool = AtomicBool::new(false);
 static NVDEC_BROKEN: AtomicBool = AtomicBool::new(false);
 /// Source height a hardware decoder could not keep the frame rate at (the
 /// iGPU scaling 8K, say): skipped from that height up.
@@ -709,9 +711,15 @@ fn video_decoder(stream: &Stream, at: f64, size: (u32, u32)) -> Option<VideoFeed
     let native = hw.is_none() && sw >= 2 && sh >= 2 && sw <= w && sh <= h && (sw, sh) != (w, h)
         && std::env::var("YT_NATIVE").as_deref() != Ok("0");
     let filter = limit + &match hw {
-        // NV12 on the GPU needs even sizes: scale there to the even size above,
-        // download, cut the odd column/row off on the CPU
-        Some(Hw::Vaapi(_)) => format!("scale_vaapi=w={}:h={}:format=nv12,hwdownload,format=nv12,crop={w}:{h}:0:0:exact=1", w + w % 2, h + h % 2),
+        // even sizes on the GPU: scale there to the even size above, download,
+        // cut the odd column/row off on the CPU. I420 straight from the GPU's
+        // scaler: NV12 needed a pass on the CPU to split its colour plane
+        // (ffmpeg 17.7 -> 10.9 Mcycles a 1838x1036 frame; the same picture,
+        // chroma within 3 levels); NV12 where the driver refuses I420.
+        Some(Hw::Vaapi(_)) => {
+            let f = if VAAPI_NO_I420.load(Ordering::Relaxed) { "nv12" } else { "yuv420p" };
+            format!("scale_vaapi=w={}:h={}:format={f},hwdownload,format={f},crop={w}:{h}:0:0:exact=1", w + w % 2, h + h % 2)
+        }
         // YouTube tags its video BT.709: taking that as the input's matrix
         // leaves the decoder's bytes as they are (no colour conversion). The
         // size is still given, so frames are that size whatever the stream is.
@@ -1047,6 +1055,8 @@ impl Playback {
             && (v.done.load(Ordering::Acquire) || v.started.elapsed() > Duration::from_secs(6))
         {
             match hw {
+                // I420 out of the scaler first; then NV12; then no VA-API
+                Hw::Vaapi(_) if !VAAPI_NO_I420.swap(true, Ordering::Relaxed) => {}
                 Hw::Vaapi(_) => VAAPI_BROKEN.store(true, Ordering::Relaxed),
                 Hw::Nvdec(_) => NVDEC_BROKEN.store(true, Ordering::Relaxed),
             }
