@@ -603,6 +603,8 @@ fn out_fps(stream: &Stream) -> f64 {
 
 /// Set once a hardware decoder failed to give a picture: skipped from then on.
 static VAAPI_BROKEN: AtomicBool = AtomicBool::new(false);
+/// The driver would not show its picture's own memory: ffmpeg copies it out.
+static VAAPI_NO_MAP: AtomicBool = AtomicBool::new(false);
 /// The VA-API scaler would not give I420: NV12 is downloaded and split on the CPU.
 static VAAPI_NO_I420: AtomicBool = AtomicBool::new(false);
 static NVDEC_BROKEN: AtomicBool = AtomicBool::new(false);
@@ -721,7 +723,10 @@ fn video_decoder(stream: &Stream, at: f64, size: (u32, u32)) -> Option<VideoFeed
         // chroma within 3 levels); NV12 where the driver refuses I420.
         Some(Hw::Vaapi(_)) => {
             let f = if VAAPI_NO_I420.load(Ordering::Relaxed) { "nv12" } else { "yuv420p" };
-            format!("scale_vaapi=w={}:h={}:format={f},hwdownload,format={f},crop={w}:{h}:0:0:exact=1", w + w % 2, h + h % 2)
+            // read in place where the driver lets us: hwdownload copies every
+            // picture twice first (ffmpeg took 30 % more, the same bytes)
+            let get = if VAAPI_NO_MAP.load(Ordering::Relaxed) { "hwdownload" } else { "hwmap=mode=read+direct" };
+            format!("scale_vaapi=w={}:h={}:format={f},{get},format={f},crop={w}:{h}:0:0:exact=1", w + w % 2, h + h % 2)
         }
         // YouTube tags its video BT.709: taking that as the input's matrix
         // leaves the decoder's bytes as they are (no colour conversion). The
@@ -1077,7 +1082,8 @@ impl Playback {
             && (v.done.load(Ordering::Acquire) || v.started.elapsed() > Duration::from_secs(6))
         {
             match hw {
-                // I420 out of the scaler first; then NV12; then no VA-API
+                // read in place first; then copied; then as NV12; then no VA-API
+                Hw::Vaapi(_) if !VAAPI_NO_MAP.swap(true, Ordering::Relaxed) => {}
                 Hw::Vaapi(_) if !VAAPI_NO_I420.swap(true, Ordering::Relaxed) => {}
                 Hw::Vaapi(_) => VAAPI_BROKEN.store(true, Ordering::Relaxed),
                 Hw::Nvdec(_) => NVDEC_BROKEN.store(true, Ordering::Relaxed),
