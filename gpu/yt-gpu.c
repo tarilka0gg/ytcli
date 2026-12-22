@@ -48,6 +48,8 @@ static const uint32_t shader[] =
 /* what the shader is told, as its push constants */
 typedef struct {
 	int32_t w, h, left, top, width, bands, cell_w, cell_h, samples;
+	/* in pixels: from row to row, before the first, before the samples */
+	int32_t stride, origin, area;
 } Letters;
 
 typedef struct {
@@ -433,6 +435,7 @@ int
 main(int argc, char **argv)
 {
 	enum { NODE = 1, URL, AT, FPS, W, H, LEFT, TOP, WIDTH, BANDS, CELL_W, CELL_H, SAMPLES,
+		STRIDE, ORIGIN, AREA,
 		TONE, INK,
 		LIVE, REQUEST, AGENT, BUFFERS };
 	AVFormatContext *f = NULL;
@@ -457,17 +460,20 @@ main(int argc, char **argv)
 	step = 1 / fmax(atof(argv[FPS]), 1);
 	live = atoi(argv[LIVE]);
 	l = (Letters){ atoi(argv[W]), atoi(argv[H]), atoi(argv[LEFT]), atoi(argv[TOP]), atoi(argv[WIDTH]),
-		atoi(argv[BANDS]), atoi(argv[CELL_W]), atoi(argv[CELL_H]), atoi(argv[SAMPLES]) };
+		atoi(argv[BANDS]), atoi(argv[CELL_W]), atoi(argv[CELL_H]), atoi(argv[SAMPLES]),
+		atoi(argv[STRIDE]), atoi(argv[ORIGIN]), atoi(argv[AREA]) };
 	if (l.w < 2 || l.h < 2 || l.h % 2 || l.left < 0 || l.top < 0 || l.top % 2 || l.width < 1 || l.bands < 1 ||
 	    l.cell_w < 2 || l.cell_h < 2 || l.cell_w > 256 || l.cell_h > 256 || l.width % l.cell_w ||
-	    l.left + l.w > l.width / l.cell_w * 2 || l.top + l.h > 4 * l.bands)
+	    l.left + l.w > l.width / l.cell_w * 2 || l.top + l.h > 4 * l.bands ||
+	    l.stride < l.width || l.origin < 0 || l.origin % l.stride + l.width > l.stride ||
+	    (int64_t)l.origin + (int64_t)l.stride * (l.bands * l.cell_h - 1) + l.width > l.area)
 		FAIL(3, "a layout it does not draw");
 
 	open_device(argv[NODE]);
 	make_table(argv[TONE], argv[INK], (size_t)l.cell_w * l.cell_h * 16);
 	make_pipeline();
 	n = argc - BUFFERS;
-	len = ((size_t)l.width * l.bands * l.cell_h * 4 + (l.samples ? (size_t)l.w * l.h * 4 : 0) + 4095) & ~(size_t)4095;
+	len = ((size_t)l.area * 4 + (l.samples ? (size_t)l.w * l.h * 4 : 0) + 4095) & ~(size_t)4095;
 	for (i = 0; i < n; i++) {
 		struct stat st;
 		int fd = open(argv[BUFFERS + i], O_RDWR | O_CLOEXEC);

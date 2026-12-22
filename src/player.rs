@@ -537,6 +537,8 @@ pub struct Letters {
     pub at: (usize, usize),
     /// The picture itself is wanted too, for the text over it.
     pub samples: bool,
+    /// The terminal takes [`underlay::kitty::Buffer::create_apart`].
+    pub apart: bool,
 }
 
 /// Buffers `yt-gpu` draws into: three waiting for their time, one shown, two
@@ -788,12 +790,17 @@ fn letters_decoder(stream: &Stream, at: f64, size: (u32, u32), letters: &Arc<Let
         return None;
     }
     let more = if letters.samples { size.0 as usize * size.1 as usize } else { 0 };
-    let buffers = (0..LAYERS).map(|_| underlay::kitty::Buffer::create(r.width, r.height, more)).collect::<std::io::Result<Vec<_>>>().ok()?;
+    let new_buffer = if letters.apart { underlay::kitty::Buffer::create_apart } else { underlay::kitty::Buffer::create };
+    let buffers = (0..LAYERS).map(|_| new_buffer(r.width, r.height, more)).collect::<std::io::Result<Vec<_>>>().ok()?;
     let rate = out_fps(stream);
     let start = if stream.live { 0.0 } else { at };
     let mut cmd = Command::new(program);
     cmd.arg(node).arg(url).arg(format!("{start:.3}")).arg(format!("{rate:.3}"));
     for n in [size.0, size.1, letters.at.0 as u32, letters.at.1 as u32, r.width, r.bands, r.cell.0, r.cell.1, letters.samples.into()] {
+        cmd.arg(n.to_string());
+    }
+    // (all of one kind and size)
+    for n in [buffers[0].stride(), buffers[0].origin(), buffers[0].area()] {
         cmd.arg(n.to_string());
     }
     cmd.arg(hex(&r.tone))
@@ -1512,7 +1519,8 @@ mod tests {
             o.max_layer_pixels = 4_000_000;
             let recipe = underlay::yuv420_recipe(size, at, style, &o).expect("a recipe");
             let r = recipe.clone();
-            let letters = Arc::new(Letters { recipe, at, samples: style != Mini });
+            // both kinds of memory
+            let letters = Arc::new(Letters { recipe, at, samples: style != Mini, apart: cols % 4 != 0 || style != Mini });
             let mut feed = letters_decoder(&stream, start, size, &letters).expect("yt-gpu starts");
             let (w, h) = (size.0 + size.0 % 2, size.1);
             let vf = format!("scale_vaapi=w={w}:h={h}:format=nv12,hwdownload,format=nv12,format=yuv420p,crop={}:{h}:0:0:exact=1", size.0);
@@ -1535,7 +1543,7 @@ mod tests {
                     underlay::render_text(&samples, style).write_text(&mut b, 0, 0);
                     assert!(a == b);
                 }
-                assert!(layer.buffer().bytes() == want, "picture {n} of {size:?} in cells of {cell:?} differs");
+                assert!(layer.buffer().rows().eq(want.chunks(r.width as usize * 4)), "picture {n} of {size:?} in cells of {cell:?} differs");
                 n += 1;
             }
             assert_eq!(n as usize, raw.len() / len, "{size:?}");

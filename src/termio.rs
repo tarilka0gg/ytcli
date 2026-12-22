@@ -68,6 +68,9 @@ pub struct Graphics {
     /// Takes layers as premultiplied BGRA (underlay::kitty::PREMULTIPLIED,
     /// st-fast): it hands them to X without converting them.
     pub premultiplied: bool,
+    /// Takes them in memory its compositor can show without a copy
+    /// (underlay::kitty::Buffer::create_apart; underterm).
+    pub apart: bool,
 }
 
 fn wait_input(timeout: Duration) -> bool {
@@ -155,6 +158,10 @@ pub fn probe() -> Graphics {
     }
     // a format only st-fast knows; others answer with an error, or nothing
     let _ = write!(query, "\x1b_Gi=33,s=1,v=1,a=q,t=d,f={};AAAAAA==\x1b\\", underlay::kitty::PREMULTIPLIED);
+    let apart = underlay::kitty::Buffer::create_apart(1, 1, 0).ok();
+    if let Some(b) = &apart {
+        query.extend_from_slice(b.query(34).as_bytes());
+    }
     query.extend_from_slice(b"\x1b[16t\x1b[c");
     let mut replies = Vec::new();
     let mut out = io::stdout().lock();
@@ -235,7 +242,8 @@ fn parse(r: &[u8]) -> Graphics {
         }
     }
     let premultiplied = shm && find(r, b"_Gi=33;OK");
-    Graphics { transfer, cell, premultiplied }
+    let apart = premultiplied && find(r, b"_Gi=34;OK");
+    Graphics { transfer, cell, premultiplied, apart }
 }
 
 /// Key reader that never turns terminal replies into keys.
@@ -399,6 +407,8 @@ mod tests {
         let st = parse(b"\x1b_Gi=31;OK\x1b\\\x1b_Gi=32;OK\x1b\\\x1b_Gi=33;OK\x1b\\\x1b[?62;c");
         assert!(st.premultiplied);
         // only with shared memory: that is the path that converts nothing
+        assert!(!st.apart);
         assert!(!parse(b"\x1b_Gi=31;OK\x1b\\\x1b_Gi=33;OK\x1b\\").premultiplied);
+        assert!(parse(b"\x1b_Gi=31;OK\x1b\\\x1b_Gi=32;OK\x1b\\\x1b_Gi=33;OK\x1b\\\x1b_Gi=34;OK\x1b\\\x1b[?62;c").apart);
     }
 }

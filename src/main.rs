@@ -215,6 +215,8 @@ struct App {
     /// Pictures drawn by the GPU that newer ones replaced: the terminal may
     /// still be reading them.
     replaced: std::collections::VecDeque<player::Frame>,
+    /// The terminal takes them in memory the compositor can show itself.
+    apart: bool,
     /// How the GPU draws the layout it was last asked for.
     letters: std::cell::RefCell<Option<(LettersKey, Option<Arc<player::Letters>>)>>,
     /// The player's bottom line as last written: written again only when it
@@ -1916,7 +1918,7 @@ impl App {
             if last.as_ref().is_none_or(|(k, _)| *k != key) {
                 let opts = underlay::Options { premultiplied: true, ..layout.opts };
                 let made = underlay::yuv420_recipe(frame, (x, y), layout.style, &opts)
-                    .map(|recipe| Arc::new(player::Letters { recipe, at: (x, y), samples: !layout.fine && layout.style != Style::Mini }));
+                    .map(|recipe| Arc::new(player::Letters { recipe, at: (x, y), samples: !layout.fine && layout.style != Style::Mini, apart: self.apart }));
                 *last = Some((key, made));
             }
             last.as_ref().and_then(|(_, made)| made.clone())
@@ -2057,14 +2059,17 @@ fn fine_grid(cols: u16, rows: u16, cell: (u16, u16), scale: f32) -> (u16, u16, (
 
 fn video_layout(video: (u32, u32), style: Style, cols: u16, rows: u16, cell: (u16, u16), scale: f32) -> Layout {
     let mini = matches!(style, Style::OverMini | Style::EdgeMini | Style::Mini);
-    let (style, gcols, grows, gcell, max, fine) = if scale > 1.01 && mini {
+    let (style, gcols, grows, gcell, fine) = if scale > 1.01 && mini {
         let (fine_cols, fine_rows, fine_cell) = fine_grid(cols, rows, cell, scale);
-        (Style::Mini, fine_cols, fine_rows, fine_cell, 4_000_000, true)
+        (Style::Mini, fine_cols, fine_rows, fine_cell, true)
     } else {
-        (style, cols, rows, cell, 2_000_000, false)
+        (style, cols, rows, cell, false)
     };
     let mut opts = Options::new(gcols, grows, gcell);
-    opts.max_layer_pixels = max;
+    // letters as large as a 2560 x 1440 window: a smaller layer is enlarged by
+    // the terminal, which costs far more than drawing all of it (1x there: a
+    // whole core)
+    opts.max_layer_pixels = if mini { 4_000_000 } else { 2_000_000 };
     let (sw, sh) = (usize::from(gcols) * 2, usize::from(grows) * 4);
     let area = (f32::from(cols) * f32::from(cell.0.max(1)), f32::from(rows) * f32::from(cell.1.max(1)));
     let (vw, vh) = (video.0.max(1) as f32, video.1.max(1) as f32);
@@ -2324,8 +2329,9 @@ fn run(config: Config, may_login: bool, start: String) -> io::Result<()> {
         video_pacing: true,
         video_text: false,
         last_frame: None,
-            replaced: Default::default(),
-            letters: Default::default(),
+        replaced: Default::default(),
+        apart: caps.apart,
+        letters: Default::default(),
         bar_line: None,
         refetched: (String::new(), 0),
         blanked: String::new(),
@@ -2514,7 +2520,7 @@ fn run(config: Config, may_login: bool, start: String) -> io::Result<()> {
                             l.size == f.size
                                 && match (&l.layer, &f.layer) {
                                     (None, None) => l.data == f.data,
-                                    (Some(a), Some(b)) => a.letters() == b.letters() && a.buffer().bytes() == b.buffer().bytes(),
+                                    (Some(a), Some(b)) => a.letters() == b.letters() && a.buffer().rows().eq(b.buffer().rows()),
                                     _ => false,
                                 }
                         });

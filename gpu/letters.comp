@@ -7,25 +7,25 @@ layout(binding = 1) uniform sampler2D C;
 layout(binding = 2) writeonly buffer Out { uint px[]; };
 // tone: a colour by the sum of two samples; ink: alpha by pixel of the cell and letter
 layout(binding = 3) readonly buffer Tab { int luma[256]; int rv[256]; int gu[256]; int gv[256]; int bu[256]; int tone[512]; uint ink[]; };
-layout(push_constant) uniform P { int w, h, left, top, width, bands, cell_w, cell_h, samples; };
+layout(push_constant) uniform P { int w, h, left, top, width, bands, cell_w, cell_h, samples, stride, origin, area; };
 int byte_(float v) { return int(v * 255.0 + 0.5); }
 void main() {
 	ivec2 g = ivec2(gl_GlobalInvocationID.xy);
 	if (g.x >= width / cell_w * 2 || g.y >= 2 * bands) return;
 	ivec2 hf = g & 1, half_ = ivec2(cell_w, cell_h) / 2;
 	ivec2 from = hf * half_, size = mix(half_, ivec2(cell_w, cell_h) - half_, equal(hf, ivec2(1)));
-	int at = ((g.y >> 1) * cell_h + from.y) * width + (g.x >> 1) * cell_w + from.x;
+	int at = origin + ((g.y >> 1) * cell_h + from.y) * stride + (g.x >> 1) * cell_w + from.x;
 	int x = g.x - left, y = 2 * g.y - top;
 	if (x < 0 || x >= w || y < 0 || y + 1 >= h) {
 		for (int d = 0; d < size.y; d++)
-			for (int e = 0; e < size.x; e++) px[at + d * width + e] = 0;
+			for (int e = 0; e < size.x; e++) px[at + d * stride + e] = 0;
 		return;
 	}
 	vec2 uv = texelFetch(C, ivec2(x >> 1, y >> 1), 0).rg;
 	int u = byte_(uv.r), v = byte_(uv.g);
 	int ya = byte_(texelFetch(Y, ivec2(x, y), 0).r), yb = byte_(texelFetch(Y, ivec2(x, y + 1), 0).r);
 	if (samples != 0) {
-		int to = width * bands * cell_h + y * w + x;
+		int to = area + y * w + x;
 		px[to] = uint(ya | u << 8 | v << 16);
 		px[to + w] = uint(yb | u << 8 | v << 16);
 	}
@@ -45,7 +45,7 @@ void main() {
 		for (int e = 0; e < size.x; e++) {
 			int i = int(ink[((from.y + d) * cell_w + from.x + e) * 16 + letter]);
 			ivec3 p = ((c * i + 128) * 257) >> 16;
-			px[at + d * width + e] = uint(p.b | p.g << 8 | p.r << 16 | i << 24);
+			px[at + d * stride + e] = uint(p.b | p.g << 8 | p.r << 16 | i << 24);
 		}
 	}
 }
