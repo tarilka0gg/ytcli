@@ -205,6 +205,9 @@ struct App {
     video_text: bool,
     /// The picture on screen (I420), kept for redraws.
     last_frame: Option<player::Frame>,
+    /// Pictures drawn by the GPU that newer ones replaced: the terminal may
+    /// still be reading them.
+    replaced: std::collections::VecDeque<player::Frame>,
     /// The player's bottom line as last written: written again only when it
     /// changes (each write makes the terminal redraw the row). None after
     /// the screen was cleared.
@@ -1770,7 +1773,10 @@ impl App {
             // 4x mini video: the layer straight from the frame, in one pass
             // (no samples, no text cells); the samples otherwise
             let one_pass = fine && layout.style == Style::Mini;
-            let samples = (!one_pass).then(|| video_samples(img, &layout));
+            // drawn by the GPU already; for another layout (the window was
+            // resized just now) it is no use: the next one comes at once
+            let ready = img.layer.as_ref();
+            let samples = (!one_pass && ready.is_none()).then(|| video_samples(img, &layout));
             if fine && self.video_text {
                 // no text layer at this size: wipe "loading…" and old letters
                 if let Some(t) = &mut self.tiles {
@@ -1791,6 +1797,15 @@ impl App {
                 None => underlay::layer_size_for(layout.style, o),
             };
             match (size, &mut self.video_kitty) {
+                (Some(size), Some(k)) if ready.is_some() => {
+                    let layer = ready.expect("asked above");
+                    let r = &layer.letters().recipe;
+                    if (r.width, r.height) == size && one_pass && k.place_ready(out, size, 0, 0, lc, lr, true, layer.buffer()).is_ok() {
+                        self.video_unanswered = self.video_unanswered.saturating_add(1);
+                        self.video_sent_at = Instant::now();
+                        self.video_shown = true;
+                    }
+                }
                 (Some(size), Some(k)) => {
                     if k
                         // into one of a few buffers made once: it holds an old
@@ -1866,7 +1881,7 @@ impl App {
     /// What the decoder should output: the full picture for the image style,
     /// otherwise just underlay's sample grid (2x4 per cell), so nothing larger
     /// than needed is decoded, piped or resized.
-    fn frame_size(&self, size: term::Size) -> Option<(u32, u32)> {
+    fn frame_size(&self, size: term::Size) -> Option<((u32, u32), Option<player::Letters>)> {
         let (_, p) = self.playing.as_ref()?;
         let (vw, vh) = (p.stream.width as f32, p.stream.height as f32);
         if vw < 2.0 || vh < 2.0 {
@@ -1875,8 +1890,15 @@ impl App {
         let style = if self.video_kitty.is_some() { self.config.style } else { self.config.style.fallback() };
         let rows = size.rows.saturating_sub(1).max(1);
         let layout = video_layout((p.stream.width, p.stream.height), style, size.cols, rows, self.cell, self.config.scale);
-        let (_, _, w, h) = layout.fit;
-        Some((w as u32, h as u32))
+        let (x, y, w, h) = layout.fit;
+        let frame = (w as u32, h as u32);
+        // a terminal that takes the letters as the GPU draws them
+        let takes = self.video_kitty.as_ref().is_some_and(|k| k.premultiplied && k.transfer == underlay::kitty::Transfer::Shared);
+        let letters = (takes && layout.fine)
+            .then(|| underlay::yuv420_recipe(frame, (x, y), layout.style, &underlay::Options { premultiplied: true, ..layout.opts }))
+            .flatten()
+            .map(|recipe| player::Letters { recipe, at: (x, y) });
+        Some((frame, letters))
     }
 
     fn player_bar(&self, cols: usize) -> String {
@@ -2278,6 +2300,7 @@ fn run(config: Config, may_login: bool, start: String) -> io::Result<()> {
         video_pacing: true,
         video_text: false,
         last_frame: None,
+            replaced: Default::default(),
         bar_line: None,
         refetched: (String::new(), 0),
         blanked: String::new(),
@@ -2427,6 +2450,7 @@ fn run(config: Config, may_login: bool, start: String) -> io::Result<()> {
         let mut wait = Duration::from_millis(if app.resolving.is_some() { 60 } else { 250 });
         match app.view {
             View::List => {
+                app.replaced.clear();
                 let second = app.playing.as_ref().map_or(0, |(_, p)| p.clock() as u64);
                 if second != last_second {
                     last_second = second;
@@ -2453,20 +2477,33 @@ fn run(config: Config, may_login: bool, start: String) -> io::Result<()> {
                 let mut bar = false;
                 let wanted = app.frame_size(size);
                 if let Some((_, p)) = &mut app.playing {
-                    if let Some(w) = wanted {
-                        p.set_frame_size(w);
+                    if let Some((w, letters)) = wanted {
+                        p.set_frame_size(w, letters);
                     }
                     let (due, _) = p.due_frame();
                     if let Some(f) = due {
                         // the same picture as the one shown (a still scene, a
                         // slide): nothing to draw or send. Compared as bytes,
                         // which stops at the first difference in moving video.
-                        let same = app.last_frame.as_ref().is_some_and(|l| l.size == f.size && l.data == f.data);
+                        let same = app.last_frame.as_ref().is_some_and(|l| {
+                            l.size == f.size
+                                && match (&l.layer, &f.layer) {
+                                    (None, None) => l.data == f.data,
+                                    (Some(a), Some(b)) => a.letters() == b.letters() && a.buffer().bytes() == b.buffer().bytes(),
+                                    _ => false,
+                                }
+                        });
                         if same {
                             p.recycle(f.data);
                         } else {
-                            if let Some(old) = app.last_frame.take() {
-                                p.recycle(old.data);
+                            match app.last_frame.take() {
+                                Some(old) if old.layer.is_some() => app.replaced.push_back(old),
+                                Some(old) => p.recycle(old.data),
+                                None => {}
+                            }
+                            // (one by one once they are drawn here again)
+                            if app.replaced.len() > 2 || f.layer.is_none() {
+                                app.replaced.pop_front();
                             }
                             app.last_frame = Some(f);
                             new_frame = true;

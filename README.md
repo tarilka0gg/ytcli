@@ -56,6 +56,13 @@ cargo build --release
 install -Dm755 target/release/yt ~/.local/bin/yt
 ```
 
+With an Intel integrated GPU, build the optional `yt-gpu` too (Vulkan headers and loader, FFmpeg headers, and at runtime Mesa's Vulkan driver). It decodes and draws the video on that GPU: a 1080p60 video filling the window takes about 5 % of one core for `yt` and its helpers instead of 26 %, and looks the same. `yt` uses it when it lies beside it and the terminal takes such pictures (underterm, mini style at 5x), and does without it everywhere else. `YT_GPU=0` turns it off.
+
+```sh
+make -C gpu
+make -C gpu install
+```
+
 Packages for the build:
 
 | Distro | Packages |

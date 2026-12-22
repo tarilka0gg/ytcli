@@ -9,7 +9,7 @@ use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 use serde_json::Value;
 use std::collections::VecDeque;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -525,6 +525,50 @@ pub struct Frame {
     pub pts: f64,
     pub data: Vec<u8>,
     pub size: (u32, u32),
+    /// The letters of this picture, drawn by the GPU (then `data` is empty).
+    pub layer: Option<Layer>,
+}
+
+/// How the GPU is to draw the picture: underlay's recipe, and where the
+/// picture sits in the grid of samples.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Letters {
+    pub recipe: underlay::Recipe,
+    pub at: (usize, usize),
+}
+
+/// Buffers `yt-gpu` draws into: three waiting for their time, one shown, two
+/// the terminal may still read, one being drawn.
+const LAYERS: usize = 7;
+
+struct Layers {
+    buffers: Vec<underlay::kitty::Buffer>,
+    letters: Letters,
+    /// Where `yt-gpu` hears which buffer is free again.
+    free: Mutex<std::process::ChildStdin>,
+}
+
+/// One drawn picture. Its buffer is drawn again once this is dropped.
+pub struct Layer {
+    all: Arc<Layers>,
+    which: usize,
+}
+
+impl Layer {
+    pub fn buffer(&self) -> &underlay::kitty::Buffer {
+        &self.all.buffers[self.which]
+    }
+
+    pub fn letters(&self) -> &Letters {
+        &self.all.letters
+    }
+}
+
+impl Drop for Layer {
+    fn drop(&mut self) {
+        // (it may have ended: nothing to tell then)
+        let _ = self.all.free.lock().unwrap_or_else(|e| e.into_inner()).write_all(&[self.which as u8]);
+    }
 }
 
 /// Bytes of one I420 picture.
@@ -547,6 +591,8 @@ struct VideoFeed {
     window: Option<(Instant, u64)>,
     /// Decoding on a GPU.
     hw: Option<Hw>,
+    /// Drawing there too (`yt-gpu`).
+    letters: bool,
     started: Instant,
     /// Frames per second this decoder was asked for.
     fps: f64,
@@ -686,7 +732,91 @@ fn hw_decoder(stream: &Stream) -> Option<Hw> {
     None
 }
 
-fn video_decoder(stream: &Stream, at: f64, size: (u32, u32)) -> Option<VideoFeed> {
+/// `yt-gpu` failed: not tried again.
+static LETTERS_BROKEN: AtomicBool = AtomicBool::new(false);
+/// Its exit status when the stream, not the GPU, was the trouble.
+const NO_STREAM: i32 = 4;
+
+/// The program that decodes and draws on the integrated GPU (gpu/ in the
+/// source), beside `yt` where it is installed. YT_GPU: 0 off, or its path.
+fn letters_program() -> Option<&'static Path> {
+    static PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        let path = match std::env::var_os("YT_GPU") {
+            Some(v) if v == "0" => return None,
+            Some(v) if !v.is_empty() => v.into(),
+            _ => std::env::current_exe().ok()?.parent()?.join("yt-gpu"),
+        };
+        path.is_file().then_some(path)
+    })
+    .as_deref()
+}
+
+/// The picture decoded, scaled and drawn as letters by `yt-gpu`: 3 % of a
+/// core where [`video_decoder`] and drawing here take 24 % (1840x1040, 60
+/// fps), for the same picture. None when that is not to be had.
+fn letters_decoder(stream: &Stream, at: f64, size: (u32, u32), letters: &Letters) -> Option<VideoFeed> {
+    if LETTERS_BROKEN.load(Ordering::Relaxed) || !size.1.is_multiple_of(2) || size.0 < 2 || size.1 < 2 {
+        return None;
+    }
+    let url = stream.video.as_deref()?;
+    let program = letters_program()?;
+    let Some(Hw::Vaapi(node)) = hw_decoder(stream) else { return None };
+    let r = &letters.recipe;
+    if r.height != r.bands * r.cell_h {
+        return None;
+    }
+    let buffers = (0..LAYERS).map(|_| underlay::kitty::Buffer::create(r.width, r.height)).collect::<std::io::Result<Vec<_>>>().ok()?;
+    let rate = out_fps(stream);
+    let ink: String = r.ink.iter().flatten().flatten().map(|a| format!("{a:02x}")).collect();
+    let start = if stream.live { 0.0 } else { at };
+    let mut cmd = Command::new(program);
+    cmd.arg(node).arg(url).arg(format!("{start:.3}")).arg(format!("{rate:.3}"));
+    for n in [size.0, size.1, letters.at.0 as u32, letters.at.1 as u32, r.width, r.bands, r.cell_h, r.upper, r.mul, r.lift] {
+        cmd.arg(n.to_string());
+    }
+    cmd.arg(ink)
+        .arg(if stream.live { "1" } else { "0" })
+        .arg(if ffmpeg_has_request_size() { "1" } else { "0" })
+        .arg(stream.user_agent.as_deref().unwrap_or(""))
+        .args(buffers.iter().map(|b| b.path()))
+        // only the integrated GPU's driver: loading NVIDIA's wakes that card
+        .env("VK_LOADER_DRIVERS_SELECT", "*intel*,*radeon*");
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let (mut out, free) = (child.stdout.take()?, child.stdin.take()?);
+    let all = Arc::new(Layers { buffers, letters: *letters, free: Mutex::new(free) });
+    let (tx, frames): (SyncSender<Frame>, _) = sync_channel(2);
+    // (no picture bytes come from here: nothing to give back)
+    let (pool, _) = channel::<Vec<u8>>();
+    let (done, got, count) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
+    let (done_writer, got_writer, count_writer) = (Arc::clone(&done), Arc::clone(&got), Arc::clone(&count));
+    std::thread::spawn(move || {
+        let mut msg = [0u8; 12];
+        while out.read_exact(&mut msg).is_ok() {
+            let which = u32::from_le_bytes([msg[0], msg[1], msg[2], msg[3]]) as usize;
+            let pts = f64::from_le_bytes([msg[4], msg[5], msg[6], msg[7], msg[8], msg[9], msg[10], msg[11]]);
+            if which >= LAYERS {
+                break;
+            }
+            got_writer.store(true, Ordering::Release);
+            // as if every picture lasted one step: a video that holds some
+            // longer is not a decoder that is too slow
+            count_writer.fetch_max((((pts - start) * rate).round() as u64).saturating_add(1), Ordering::Relaxed);
+            let layer = Some(Layer { all: Arc::clone(&all), which });
+            if tx.send(Frame { pts, data: Vec::new(), size, layer }).is_err() {
+                return;
+            }
+        }
+        done_writer.store(true, Ordering::Release);
+    });
+    let hw = Some(Hw::Vaapi(node));
+    Some(VideoFeed { child, frames, pool, pending: VecDeque::new(), done, got, count, window: None, hw, letters: true, started: Instant::now(), fps: rate })
+}
+
+fn video_decoder(stream: &Stream, at: f64, size: (u32, u32), letters: Option<&Letters>) -> Option<VideoFeed> {
+    if let Some(feed) = letters.and_then(|l| letters_decoder(stream, at, size, l)) {
+        return Some(feed);
+    }
     let url = stream.video.as_deref()?;
     let (w, h) = size;
     let big = u64::from(stream.width) * u64::from(stream.height) > 1920 * 1088;
@@ -768,13 +898,13 @@ fn video_decoder(stream: &Stream, at: f64, size: (u32, u32)) -> Option<VideoFeed
             }
             got_writer.store(true, Ordering::Release);
             count_writer.fetch_add(1, Ordering::Relaxed);
-            if tx.send(Frame { pts: start + n as f64 * step, data, size: (w, h) }).is_err() {
+            if tx.send(Frame { pts: start + n as f64 * step, data, size: (w, h), layer: None }).is_err() {
                 return;
             }
         }
         done_writer.store(true, Ordering::Release);
     });
-    Some(VideoFeed { child, frames, pool, pending: VecDeque::new(), done, got, count, window: None, hw, started: Instant::now(), fps: rate })
+    Some(VideoFeed { child, frames, pool, pending: VecDeque::new(), done, got, count, window: None, hw, letters: false, started: Instant::now(), fps: rate })
 }
 
 impl Drop for VideoFeed {
@@ -796,6 +926,8 @@ pub struct Playback {
     want_video: bool,
     /// Size the decoder scales frames to.
     size: (u32, u32),
+    /// How the GPU may draw them, where the terminal takes such pictures.
+    letters: Option<Letters>,
     last_restart: Instant,
     /// Since when the sound has had no data while playing, and how many
     /// restarts in a row that did not bring it back.
@@ -853,7 +985,7 @@ impl Playback {
             return Err("could not start ffmpeg (is it installed?)".into());
         }
         let size = (stream.width, stream.height);
-        let video = if with_video { video_decoder(&stream, at, size) } else { None };
+        let video = if with_video { video_decoder(&stream, at, size, None) } else { None };
         Ok(Playback {
             stream,
             shared,
@@ -863,6 +995,7 @@ impl Playback {
             video,
             want_video: with_video,
             size,
+            letters: None,
             last_restart: Instant::now(),
             starved_since: None,
             stalls: 0,
@@ -931,7 +1064,7 @@ impl Playback {
         self.audio = audio_decoder(&self.stream, to, Arc::clone(&self.shared), Arc::clone(&self.prod), generation);
         self.video = None;
         if self.want_video {
-            self.video = video_decoder(&self.stream, to, self.size);
+            self.video = video_decoder(&self.stream, to, self.size, self.letters.as_ref());
         }
     }
 
@@ -941,20 +1074,24 @@ impl Playback {
         if !on {
             self.video = None;
         } else if self.video.is_none() {
-            self.video = video_decoder(&self.stream, self.clock(), self.size);
+            self.video = video_decoder(&self.stream, self.clock(), self.size, self.letters.as_ref());
         }
     }
 
     /// Decode at another size (restarts the picture decoder where the clock is).
-    pub fn set_frame_size(&mut self, size: (u32, u32)) {
+    pub fn set_frame_size(&mut self, size: (u32, u32), letters: Option<Letters>) {
         // exact, odd or not: the frame goes into underlay's samples as it is
         let size = (size.0.max(2), size.1.max(2));
-        if size == self.size || self.stream.video.is_none() {
+        // where the letters go matters only to one that draws them
+        let drawing = self.video.as_ref().is_some_and(|v| v.letters);
+        let moved = letters != self.letters && (drawing || letters_program().is_some() && !LETTERS_BROKEN.load(Ordering::Relaxed));
+        self.letters = letters;
+        if size == self.size && !moved || self.stream.video.is_none() {
             return;
         }
         self.size = size;
         if self.video.is_some() {
-            self.video = video_decoder(&self.stream, self.clock(), size);
+            self.video = video_decoder(&self.stream, self.clock(), size, self.letters.as_ref());
         }
     }
 
@@ -1076,19 +1213,21 @@ impl Playback {
         }
         // a GPU decoder refused this stream (unsupported, no memory left, no
         // driver): the next one, or software
-        if let Some(v) = &self.video
+        if let Some(v) = &mut self.video
             && let Some(hw) = v.hw
             && !v.got.load(Ordering::Acquire)
             && (v.done.load(Ordering::Acquire) || v.started.elapsed() > Duration::from_secs(6))
+            && !(v.letters && v.child.try_wait().is_ok_and(|s| s.and_then(|s| s.code()) == Some(NO_STREAM)))
         {
             match hw {
+                _ if v.letters => LETTERS_BROKEN.store(true, Ordering::Relaxed),
                 // read in place first; then copied; then as NV12; then no VA-API
                 Hw::Vaapi(_) if !VAAPI_NO_MAP.swap(true, Ordering::Relaxed) => {}
                 Hw::Vaapi(_) if !VAAPI_NO_I420.swap(true, Ordering::Relaxed) => {}
                 Hw::Vaapi(_) => VAAPI_BROKEN.store(true, Ordering::Relaxed),
                 Hw::Nvdec(_) => NVDEC_BROKEN.store(true, Ordering::Relaxed),
             }
-            self.video = video_decoder(&self.stream, clock, self.size);
+            self.video = video_decoder(&self.stream, clock, self.size, self.letters.as_ref());
             return Tick::Playing;
         }
         // a GPU decoder that cannot keep the frame rate (pictures are taken
@@ -1106,13 +1245,18 @@ impl Playback {
                 Some((t0, n0)) if t0.elapsed() >= Duration::from_secs(3) => {
                     let rate = (n - n0) as f64 / t0.elapsed().as_secs_f64();
                     v.window = Some((Instant::now(), n));
+                    if rate < v.fps * 0.85 && v.letters {
+                        LETTERS_BROKEN.store(true, Ordering::Relaxed);
+                        self.video = video_decoder(&self.stream, clock, self.size, None);
+                        return Tick::Playing;
+                    }
                     if rate < v.fps * 0.85 {
                         let slow_at = match hw {
                             Hw::Vaapi(_) => &VAAPI_SLOW_AT,
                             Hw::Nvdec(_) => &NVDEC_SLOW_AT,
                         };
                         slow_at.fetch_min(self.stream.height, Ordering::Relaxed);
-                        self.video = video_decoder(&self.stream, clock, self.size);
+                        self.video = video_decoder(&self.stream, clock, self.size, self.letters.as_ref());
                         return Tick::Playing;
                     }
                 }
@@ -1133,7 +1277,7 @@ impl Playback {
                 self.blank = 0;
                 return Tick::NoPicture;
             }
-            self.video = video_decoder(&self.stream, clock, self.size);
+            self.video = video_decoder(&self.stream, clock, self.size, self.letters.as_ref());
         }
         Tick::Playing
     }
@@ -1301,5 +1445,59 @@ mod tests {
         assert_eq!(s.expires(), Some(1_750_000_000));
         s.video = Some("https://example.com/no-expiry".into());
         assert_eq!(s.expires(), None);
+    }
+
+    /// What `yt-gpu` draws is what underlay draws from the same pictures.
+    /// Needs an integrated GPU, ffmpeg and YT_GPU=<the built yt-gpu>:
+    /// `YT_GPU=$PWD/gpu/yt-gpu cargo test --release -- --ignored letters`
+    #[test]
+    #[ignore = "needs an integrated GPU and yt-gpu"]
+    fn letters_of_the_gpu_are_underlays() {
+        let node = igpu_node().expect("an integrated GPU");
+        let clip = std::env::temp_dir().join(format!("ytcli-letters-{}.mp4", std::process::id()));
+        let ff = |args: &[&str]| Command::new("ffmpeg").args(["-v", "error", "-y"]).args(args).stderr(Stdio::inherit()).output().expect("ffmpeg");
+        ff(&["-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=2,noise=alls=40:allf=t", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-g", "20", clip.to_str().unwrap()]);
+        let stream = Stream {
+            video: Some(clip.display().to_string()),
+            audio: String::new(),
+            width: 1280,
+            height: 720,
+            vcodec: "avc1".into(),
+            fps: 30.0,
+            duration: 2.0,
+            live: false,
+            user_agent: None,
+            title: String::new(),
+            channel: String::new(),
+        };
+        // (cols, rows, cell, picture, at, start)
+        for (cols, rows, cell, size, at, start) in [
+            (920, 260, (2, 4), (1838, 1036), (1, 2), 0.0),
+            (400, 90, (2, 5), (639, 360), (80, 0), 0.0),
+            (400, 101, (2, 6), (797, 398), (1, 2), 1.0),
+            (333, 77, (2, 9), (665, 300), (0, 4), 0.5),
+        ] {
+            let mut o = underlay::Options::new(cols, rows, cell);
+            o.premultiplied = true;
+            let recipe = underlay::yuv420_recipe(size, at, underlay::Style::Mini, &o).expect("one pass");
+            let mut feed = letters_decoder(&stream, start, size, &Letters { recipe, at }).expect("yt-gpu starts");
+            let (w, h) = (size.0 + size.0 % 2, size.1);
+            let vf = format!("scale_vaapi=w={w}:h={h}:format=nv12,hwdownload,format=nv12,format=yuv420p,crop={}:{h}:0:0:exact=1", size.0);
+            let raw = ff(&["-hwaccel", "vaapi", "-hwaccel_device", node, "-hwaccel_output_format", "vaapi", "-ss", &start.to_string(), "-i", clip.to_str().unwrap(), "-vf", &vf, "-f", "rawvideo", "-"]).stdout;
+            let len = i420_len(size.0, size.1);
+            let mut n = 0;
+            while let Ok(f) = feed.frames.recv_timeout(Duration::from_secs(5)) {
+                assert!((f.pts - start - f64::from(n) / 30.0).abs() < 0.002, "picture {n} at {}", f.pts);
+                let mut want = vec![0u8; (recipe.width * recipe.height * 4) as usize];
+                let at_byte = n as usize * len;
+                assert!(underlay::render_yuv420_layer(&raw[at_byte..at_byte + len], size, at, underlay::Style::Mini, &o, &mut want));
+                assert!(f.layer.as_ref().unwrap().buffer().bytes() == want, "picture {n} of {size:?} differs");
+                n += 1;
+            }
+            assert_eq!(n as usize, raw.len() / len, "{size:?}");
+            assert!(n >= 30);
+            let _ = feed.child.wait();
+        }
+        let _ = std::fs::remove_file(&clip);
     }
 }
