@@ -17,6 +17,7 @@ use player::{Playback, Stream};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 use underlay::kitty::Kitty;
@@ -120,6 +121,12 @@ enum Hit {
 /// A clickable area: rows `r0..r1`, columns `c0..c1` (0-based cells).
 type Area = (u16, u16, u16, u16, Hit);
 
+/// The size the decoder is asked for, and how the GPU may draw it.
+type WantedFrame = ((u32, u32), Option<Arc<player::Letters>>);
+
+/// Picture size and place, style, and the grid (columns, rows, cell).
+type LettersKey = ((u32, u32), (usize, usize), Style, (u16, u16, (u16, u16)));
+
 struct App {
     config: Config,
     client: Client,
@@ -208,6 +215,8 @@ struct App {
     /// Pictures drawn by the GPU that newer ones replaced: the terminal may
     /// still be reading them.
     replaced: std::collections::VecDeque<player::Frame>,
+    /// How the GPU draws the layout it was last asked for.
+    letters: std::cell::RefCell<Option<(LettersKey, Option<Arc<player::Letters>>)>>,
     /// The player's bottom line as last written: written again only when it
     /// changes (each write makes the terminal redraw the row). None after
     /// the screen was cleared.
@@ -1776,16 +1785,18 @@ impl App {
             // drawn by the GPU already; for another layout (the window was
             // resized just now) it is no use: the next one comes at once
             let ready = img.layer.as_ref();
-            let samples = (!one_pass && ready.is_none()).then(|| video_samples(img, &layout));
-            if fine && self.video_text {
-                // no text layer at this size: wipe "loading…" and old letters
+            let samples = (!one_pass && ready.is_none()).then(|| video_samples(&img.data, img.size, &layout));
+            // plain mini is all layer, at every size
+            let texty = !fine && layout.style != Style::Mini;
+            if !texty && self.video_text {
+                // no text here: wipe "loading…" and old letters
                 if let Some(t) = &mut self.tiles {
                     t.forget(out);
                 }
                 out.extend_from_slice(b"\x1b[0m\x1b[2J");
                 self.bar_line = None;
             }
-            self.video_text = !fine;
+            self.video_text = texty;
             // premultiplied BGRA when the terminal takes it (st-fast)
             let opts = underlay::Options { premultiplied: self.video_kitty.as_ref().is_some_and(|k| k.premultiplied), ..layout.opts };
             let o = &opts;
@@ -1800,7 +1811,7 @@ impl App {
                 (Some(size), Some(k)) if ready.is_some() => {
                     let layer = ready.expect("asked above");
                     let r = &layer.letters().recipe;
-                    if (r.width, r.height) == size && one_pass && k.place_ready(out, size, 0, 0, lc, lr, true, layer.buffer()).is_ok() {
+                    if (r.width, r.height) == size && layer.letters().at == (layout.fit.0, layout.fit.1) && k.place_ready(out, size, 0, 0, lc, lr, true, layer.buffer()).is_ok() {
                         self.video_unanswered = self.video_unanswered.saturating_add(1);
                         self.video_sent_at = Instant::now();
                         self.video_shown = true;
@@ -1830,7 +1841,11 @@ impl App {
                 }
                 _ => {}
             }
-            if let Some(samples) = samples.as_ref().filter(|_| !fine) {
+            // the text over a layer of the GPU's
+            if let Some(planes) = ready.filter(|_| texty).and_then(|l| l.picture()) {
+                underlay::render_text(&video_samples(&planes, img.size, &layout), layout.style).write_text(out, 0, 0);
+            }
+            if let Some(samples) = samples.as_ref().filter(|_| texty) {
                 let frame = text.unwrap_or_else(|| underlay::render_samples(samples, layout.style, o));
                 frame.write_text(out, 0, 0);
             }
@@ -1881,7 +1896,7 @@ impl App {
     /// What the decoder should output: the full picture for the image style,
     /// otherwise just underlay's sample grid (2x4 per cell), so nothing larger
     /// than needed is decoded, piped or resized.
-    fn frame_size(&self, size: term::Size) -> Option<((u32, u32), Option<player::Letters>)> {
+    fn frame_size(&self, size: term::Size) -> Option<WantedFrame> {
         let (_, p) = self.playing.as_ref()?;
         let (vw, vh) = (p.stream.width as f32, p.stream.height as f32);
         if vw < 2.0 || vh < 2.0 {
@@ -1894,10 +1909,19 @@ impl App {
         let frame = (w as u32, h as u32);
         // a terminal that takes the letters as the GPU draws them
         let takes = self.video_kitty.as_ref().is_some_and(|k| k.premultiplied && k.transfer == underlay::kitty::Transfer::Shared);
-        let letters = (takes && layout.fine)
-            .then(|| underlay::yuv420_recipe(frame, (x, y), layout.style, &underlay::Options { premultiplied: true, ..layout.opts }))
-            .flatten()
-            .map(|recipe| player::Letters { recipe, at: (x, y) });
+        let letters = takes.then(|| {
+            // worked out once for a layout, not for every picture
+            let key = (frame, (x, y), layout.style, (layout.opts.cols, layout.opts.rows, layout.opts.cell));
+            let mut last = self.letters.borrow_mut();
+            if last.as_ref().is_none_or(|(k, _)| *k != key) {
+                let opts = underlay::Options { premultiplied: true, ..layout.opts };
+                let made = underlay::yuv420_recipe(frame, (x, y), layout.style, &opts)
+                    .map(|recipe| Arc::new(player::Letters { recipe, at: (x, y), samples: !layout.fine && layout.style != Style::Mini }));
+                *last = Some((key, made));
+            }
+            last.as_ref().and_then(|(_, made)| made.clone())
+        });
+        let letters = letters.flatten();
         Some((frame, letters))
     }
 
@@ -2057,10 +2081,10 @@ fn video_layout(video: (u32, u32), style: Style, cols: u16, rows: u16, cell: (u1
 /// One video frame as samples of the layout's grid. The decoder delivers the
 /// fit's size; a frame of the old size while it restarts after a resize is
 /// placed as it is for that moment.
-fn video_samples(frame: &player::Frame, l: &Layout) -> underlay::Samples {
+fn video_samples(planes: &[u8], size: (u32, u32), l: &Layout) -> underlay::Samples {
     let (sw, sh) = l.grid;
     let (ox, oy, _, _) = l.fit;
-    underlay::Samples::from_yuv420(&frame.data, frame.size.0, frame.size.1, sw / 2, sh / 4, ox, oy)
+    underlay::Samples::from_yuv420(planes, size.0, size.1, sw / 2, sh / 4, ox, oy)
 }
 
 fn open_in_browser(url: &str) {
@@ -2301,6 +2325,7 @@ fn run(config: Config, may_login: bool, start: String) -> io::Result<()> {
         video_text: false,
         last_frame: None,
             replaced: Default::default(),
+            letters: Default::default(),
         bar_line: None,
         refetched: (String::new(), 0),
         blanked: String::new(),

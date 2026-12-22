@@ -531,10 +531,12 @@ pub struct Frame {
 
 /// How the GPU is to draw the picture: underlay's recipe, and where the
 /// picture sits in the grid of samples.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Letters {
     pub recipe: underlay::Recipe,
     pub at: (usize, usize),
+    /// The picture itself is wanted too, for the text over it.
+    pub samples: bool,
 }
 
 /// Buffers `yt-gpu` draws into: three waiting for their time, one shown, two
@@ -543,7 +545,9 @@ const LAYERS: usize = 7;
 
 struct Layers {
     buffers: Vec<underlay::kitty::Buffer>,
-    letters: Letters,
+    letters: Arc<Letters>,
+    /// The picture's size.
+    size: (u32, u32),
     /// Where `yt-gpu` hears which buffer is free again.
     free: Mutex<std::process::ChildStdin>,
 }
@@ -561,6 +565,20 @@ impl Layer {
 
     pub fn letters(&self) -> &Letters {
         &self.all.letters
+    }
+
+    /// The picture as I420, where [`Letters::samples`] asked for it.
+    pub fn picture(&self) -> Option<Vec<u8>> {
+        let (w, h) = (self.all.size.0 as usize, self.all.size.1 as usize);
+        let words = self.buffer().more().get(..w * h * 4).filter(|_| self.letters().samples)?;
+        let mut out = Vec::with_capacity(i420_len(w as u32, h as u32));
+        out.extend(words.chunks_exact(4).map(|p| p[0]));
+        for k in [1, 2] {
+            for row in words.chunks_exact(w * 4).step_by(2) {
+                out.extend(row.chunks(8).map(|p| p[k]));
+            }
+        }
+        Some(out)
     }
 }
 
@@ -755,7 +773,7 @@ fn letters_program() -> Option<&'static Path> {
 /// The picture decoded, scaled and drawn as letters by `yt-gpu`: 3 % of a
 /// core where [`video_decoder`] and drawing here take 24 % (1840x1040, 60
 /// fps), for the same picture. None when that is not to be had.
-fn letters_decoder(stream: &Stream, at: f64, size: (u32, u32), letters: &Letters) -> Option<VideoFeed> {
+fn letters_decoder(stream: &Stream, at: f64, size: (u32, u32), letters: &Arc<Letters>) -> Option<VideoFeed> {
     if LETTERS_BROKEN.load(Ordering::Relaxed) || !size.1.is_multiple_of(2) || size.0 < 2 || size.1 < 2 {
         return None;
     }
@@ -763,19 +781,23 @@ fn letters_decoder(stream: &Stream, at: f64, size: (u32, u32), letters: &Letters
     let program = letters_program()?;
     let Some(Hw::Vaapi(node)) = hw_decoder(stream) else { return None };
     let r = &letters.recipe;
-    if r.height != r.bands * r.cell_h {
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let ink = hex(&r.ink);
+    // as long as one argument may be (128 KiB): cells of some 4000 pixels
+    if ink.len() > 130_000 {
         return None;
     }
-    let buffers = (0..LAYERS).map(|_| underlay::kitty::Buffer::create(r.width, r.height)).collect::<std::io::Result<Vec<_>>>().ok()?;
+    let more = if letters.samples { size.0 as usize * size.1 as usize } else { 0 };
+    let buffers = (0..LAYERS).map(|_| underlay::kitty::Buffer::create(r.width, r.height, more)).collect::<std::io::Result<Vec<_>>>().ok()?;
     let rate = out_fps(stream);
-    let ink: String = r.ink.iter().flatten().flatten().map(|a| format!("{a:02x}")).collect();
     let start = if stream.live { 0.0 } else { at };
     let mut cmd = Command::new(program);
     cmd.arg(node).arg(url).arg(format!("{start:.3}")).arg(format!("{rate:.3}"));
-    for n in [size.0, size.1, letters.at.0 as u32, letters.at.1 as u32, r.width, r.bands, r.cell_h, r.upper, r.mul, r.lift] {
+    for n in [size.0, size.1, letters.at.0 as u32, letters.at.1 as u32, r.width, r.bands, r.cell.0, r.cell.1, letters.samples.into()] {
         cmd.arg(n.to_string());
     }
-    cmd.arg(ink)
+    cmd.arg(hex(&r.tone))
+        .arg(ink)
         .arg(if stream.live { "1" } else { "0" })
         .arg(if ffmpeg_has_request_size() { "1" } else { "0" })
         .arg(stream.user_agent.as_deref().unwrap_or(""))
@@ -784,7 +806,7 @@ fn letters_decoder(stream: &Stream, at: f64, size: (u32, u32), letters: &Letters
         .env("VK_LOADER_DRIVERS_SELECT", "*intel*,*radeon*");
     let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let (mut out, free) = (child.stdout.take()?, child.stdin.take()?);
-    let all = Arc::new(Layers { buffers, letters: *letters, free: Mutex::new(free) });
+    let all = Arc::new(Layers { buffers, letters: Arc::clone(letters), size, free: Mutex::new(free) });
     let (tx, frames): (SyncSender<Frame>, _) = sync_channel(2);
     // (no picture bytes come from here: nothing to give back)
     let (pool, _) = channel::<Vec<u8>>();
@@ -813,7 +835,7 @@ fn letters_decoder(stream: &Stream, at: f64, size: (u32, u32), letters: &Letters
     Some(VideoFeed { child, frames, pool, pending: VecDeque::new(), done, got, count, window: None, hw, letters: true, started: Instant::now(), fps: rate })
 }
 
-fn video_decoder(stream: &Stream, at: f64, size: (u32, u32), letters: Option<&Letters>) -> Option<VideoFeed> {
+fn video_decoder(stream: &Stream, at: f64, size: (u32, u32), letters: Option<&Arc<Letters>>) -> Option<VideoFeed> {
     if let Some(feed) = letters.and_then(|l| letters_decoder(stream, at, size, l)) {
         return Some(feed);
     }
@@ -927,7 +949,7 @@ pub struct Playback {
     /// Size the decoder scales frames to.
     size: (u32, u32),
     /// How the GPU may draw them, where the terminal takes such pictures.
-    letters: Option<Letters>,
+    letters: Option<Arc<Letters>>,
     last_restart: Instant,
     /// Since when the sound has had no data while playing, and how many
     /// restarts in a row that did not bring it back.
@@ -1079,7 +1101,7 @@ impl Playback {
     }
 
     /// Decode at another size (restarts the picture decoder where the clock is).
-    pub fn set_frame_size(&mut self, size: (u32, u32), letters: Option<Letters>) {
+    pub fn set_frame_size(&mut self, size: (u32, u32), letters: Option<Arc<Letters>>) {
         // exact, odd or not: the frame goes into underlay's samples as it is
         let size = (size.0.max(2), size.1.max(2));
         // where the letters go matters only to one that draws them
@@ -1470,17 +1492,28 @@ mod tests {
             title: String::new(),
             channel: String::new(),
         };
-        // (cols, rows, cell, picture, at, start)
-        for (cols, rows, cell, size, at, start) in [
-            (920, 260, (2, 4), (1838, 1036), (1, 2), 0.0),
-            (400, 90, (2, 5), (639, 360), (80, 0), 0.0),
-            (400, 101, (2, 6), (797, 398), (1, 2), 1.0),
-            (333, 77, (2, 9), (665, 300), (0, 4), 0.5),
+        use underlay::Style::{EdgeMini, Mini, OverMini};
+        // (style, cols, rows, cell, picture, at, start): every scale of a
+        // 12 x 27 cell, and odd cells
+        for (style, cols, rows, cell, size, at, start) in [
+            (Mini, 920, 260, (2, 4), (1838, 1036), (1, 2), 0.0),
+            (Mini, 400, 90, (2, 5), (639, 360), (80, 0), 0.0),
+            (Mini, 400, 101, (2, 6), (797, 398), (1, 2), 1.0),
+            (Mini, 613, 148, (3, 7), (1226, 592), (0, 0), 0.0),
+            (Mini, 460, 115, (4, 9), (919, 458), (0, 2), 0.0),
+            (Mini, 306, 74, (6, 14), (611, 290), (1, 4), 0.5),
+            (Mini, 100, 40, (5, 4), (199, 158), (0, 0), 0.0),
+            (Mini, 153, 38, (12, 27), (305, 150), (1, 2), 0.0),
+            (OverMini, 153, 38, (12, 27), (305, 150), (0, 0), 0.0),
+            (EdgeMini, 80, 24, (13, 29), (160, 90), (0, 2), 0.0),
         ] {
             let mut o = underlay::Options::new(cols, rows, cell);
             o.premultiplied = true;
-            let recipe = underlay::yuv420_recipe(size, at, underlay::Style::Mini, &o).expect("one pass");
-            let mut feed = letters_decoder(&stream, start, size, &Letters { recipe, at }).expect("yt-gpu starts");
+            o.max_layer_pixels = 4_000_000;
+            let recipe = underlay::yuv420_recipe(size, at, style, &o).expect("a recipe");
+            let r = recipe.clone();
+            let letters = Arc::new(Letters { recipe, at, samples: style != Mini });
+            let mut feed = letters_decoder(&stream, start, size, &letters).expect("yt-gpu starts");
             let (w, h) = (size.0 + size.0 % 2, size.1);
             let vf = format!("scale_vaapi=w={w}:h={h}:format=nv12,hwdownload,format=nv12,format=yuv420p,crop={}:{h}:0:0:exact=1", size.0);
             let raw = ff(&["-hwaccel", "vaapi", "-hwaccel_device", node, "-hwaccel_output_format", "vaapi", "-ss", &start.to_string(), "-i", clip.to_str().unwrap(), "-vf", &vf, "-f", "rawvideo", "-"]).stdout;
@@ -1488,10 +1521,21 @@ mod tests {
             let mut n = 0;
             while let Ok(f) = feed.frames.recv_timeout(Duration::from_secs(5)) {
                 assert!((f.pts - start - f64::from(n) / 30.0).abs() < 0.002, "picture {n} at {}", f.pts);
-                let mut want = vec![0u8; (recipe.width * recipe.height * 4) as usize];
-                let at_byte = n as usize * len;
-                assert!(underlay::render_yuv420_layer(&raw[at_byte..at_byte + len], size, at, underlay::Style::Mini, &o, &mut want));
-                assert!(f.layer.as_ref().unwrap().buffer().bytes() == want, "picture {n} of {size:?} differs");
+                let mut want = vec![0u8; (r.width * r.height * 4) as usize];
+                let planes = &raw[n as usize * len..][..len];
+                let layer = f.layer.as_ref().unwrap();
+                if style == Mini {
+                    assert!(underlay::render_yuv420_layer(planes, size, at, style, &o, &mut want));
+                } else {
+                    assert!(layer.picture().as_deref() == Some(planes), "the picture itself, {n} of {size:?}");
+                    let samples = underlay::Samples::from_yuv420(planes, size.0, size.1, cols.into(), rows.into(), at.0, at.1);
+                    let whole = underlay::render_samples_over(&samples, style, &o, &mut want);
+                    let (mut a, mut b) = (Vec::new(), Vec::new());
+                    whole.write_text(&mut a, 0, 0);
+                    underlay::render_text(&samples, style).write_text(&mut b, 0, 0);
+                    assert!(a == b);
+                }
+                assert!(layer.buffer().bytes() == want, "picture {n} of {size:?} in cells of {cell:?} differs");
                 n += 1;
             }
             assert_eq!(n as usize, raw.len() / len, "{size:?}");

@@ -34,7 +34,7 @@
 #include <unistd.h>
 
 #define SLOTS 16
-#define TAB_BYTES 8192
+#define TONES 512
 #define FAIL(code, ...) do { \
 	fprintf(stderr, "yt-gpu: " __VA_ARGS__); fputc('\n', stderr); exit(code); } while (0)
 #define VK(call) do { \
@@ -47,7 +47,7 @@ static const uint32_t shader[] =
 
 /* what the shader is told, as its push constants */
 typedef struct {
-	int32_t w, h, left, top, width, bands, cell_h, upper, mul, lift;
+	int32_t w, h, left, top, width, bands, cell_w, cell_h, samples;
 } Letters;
 
 typedef struct {
@@ -174,13 +174,28 @@ host_buffer(void *p, size_t len)
 	return b;
 }
 
-/* What underlay's tables hold (sample.rs), and the letters' ink. */
+/* n bytes of hex digits, a word each */
 static void
-make_table(const char *ink)
+unhex(int32_t *to, const char *s, size_t n)
 {
-	int32_t *t = mmap(NULL, TAB_BYTES, PROT_READ | PROT_WRITE,
-			MAP_SHARED | MAP_ANONYMOUS, -1, 0);
 	unsigned v;
+
+	if (strlen(s) != 2 * n)
+		FAIL(3, "a table of the wrong size");
+	for (; n--; s += 2) {
+		if (sscanf(s, "%2x", &v) != 1)
+			FAIL(3, "a table");
+		*to++ = v;
+	}
+}
+
+/* What underlay's tables hold (sample.rs), the letters' colours and ink. */
+static void
+make_table(const char *tone, const char *ink, size_t inks)
+{
+	size_t len = ((1280 + TONES + inks) * 4 + 4095) & ~(size_t)4095;
+	int32_t *t = mmap(NULL, len, PROT_READ | PROT_WRITE,
+			MAP_SHARED | MAP_ANONYMOUS, -1, 0);
 	int i;
 
 	if (t == MAP_FAILED)
@@ -194,14 +209,9 @@ make_table(const char *ink)
 		t[768 + i] = lroundf(c * (-0.4681f * 65536.0f));
 		t[1024 + i] = lroundf(c * (1.8556f * 65536.0f));
 	}
-	if (strlen(ink) != 512)
-		FAIL(3, "ink");
-	for (i = 0; i < 256; i++) {
-		if (sscanf(ink + 2 * i, "%2x", &v) != 1)
-			FAIL(3, "ink");
-		t[1280 + i] = v;
-	}
-	table = host_buffer(t, TAB_BYTES);
+	unhex(t + 1280, tone, TONES - 1);
+	unhex(t + 1280 + TONES, ink, inks);
+	table = host_buffer(t, len);
 }
 
 static void
@@ -331,8 +341,8 @@ draw(const AVFrame *pic, const Letters *l, int to)
 	vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
 	vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, NULL);
 	vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(*l), l);
-	/* a workgroup is 16 pixels of 4 letter rows */
-	vkCmdDispatch(cmd, (l->width + 15) / 16, (2 * l->bands + 3) / 4, 1);
+	/* a workgroup is 16 letters of 4 letter rows */
+	vkCmdDispatch(cmd, (l->width / l->cell_w * 2 + 15) / 16, (2 * l->bands + 3) / 4, 1);
 	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
 			0, 1, &done, 0, NULL, 0, NULL);
 	VK(vkEndCommandBuffer(cmd));
@@ -422,7 +432,8 @@ tell(uint32_t which, double at)
 int
 main(int argc, char **argv)
 {
-	enum { NODE = 1, URL, AT, FPS, W, H, LEFT, TOP, WIDTH, BANDS, CELL_H, UPPER, MUL, LIFT, INK,
+	enum { NODE = 1, URL, AT, FPS, W, H, LEFT, TOP, WIDTH, BANDS, CELL_W, CELL_H, SAMPLES,
+		TONE, INK,
 		LIVE, REQUEST, AGENT, BUFFERS };
 	AVFormatContext *f = NULL;
 	AVDictionary *opts = NULL;
@@ -446,16 +457,17 @@ main(int argc, char **argv)
 	step = 1 / fmax(atof(argv[FPS]), 1);
 	live = atoi(argv[LIVE]);
 	l = (Letters){ atoi(argv[W]), atoi(argv[H]), atoi(argv[LEFT]), atoi(argv[TOP]), atoi(argv[WIDTH]),
-		atoi(argv[BANDS]), atoi(argv[CELL_H]), atoi(argv[UPPER]), atoi(argv[MUL]), atoi(argv[LIFT]) };
+		atoi(argv[BANDS]), atoi(argv[CELL_W]), atoi(argv[CELL_H]), atoi(argv[SAMPLES]) };
 	if (l.w < 2 || l.h < 2 || l.h % 2 || l.left < 0 || l.top < 0 || l.top % 2 || l.width < 1 || l.bands < 1 ||
-	    l.upper < 1 || l.upper > 8 || l.cell_h <= l.upper || l.cell_h - l.upper > 8)
+	    l.cell_w < 2 || l.cell_h < 2 || l.cell_w > 256 || l.cell_h > 256 || l.width % l.cell_w ||
+	    l.left + l.w > l.width / l.cell_w * 2 || l.top + l.h > 4 * l.bands)
 		FAIL(3, "a layout it does not draw");
 
 	open_device(argv[NODE]);
-	make_table(argv[INK]);
+	make_table(argv[TONE], argv[INK], (size_t)l.cell_w * l.cell_h * 16);
 	make_pipeline();
 	n = argc - BUFFERS;
-	len = ((size_t)l.width * l.bands * l.cell_h * 4 + 4095) & ~(size_t)4095;
+	len = ((size_t)l.width * l.bands * l.cell_h * 4 + (l.samples ? (size_t)l.w * l.h * 4 : 0) + 4095) & ~(size_t)4095;
 	for (i = 0; i < n; i++) {
 		struct stat st;
 		int fd = open(argv[BUFFERS + i], O_RDWR | O_CLOEXEC);

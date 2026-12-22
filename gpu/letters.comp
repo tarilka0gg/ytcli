@@ -1,26 +1,37 @@
 #version 450
+// underlay's mini letters (src/layers.rs there), one invocation a letter:
+// two samples of the picture, one under the other, in one colour.
 layout(local_size_x = 16, local_size_y = 4) in;
 layout(binding = 0) uniform sampler2D Y;
 layout(binding = 1) uniform sampler2D C;
 layout(binding = 2) writeonly buffer Out { uint px[]; };
-layout(binding = 3) readonly buffer Tab { int luma[256]; int rv[256]; int gu[256]; int gv[256]; int bu[256]; uint ink[2 * 8 * 16]; };
-layout(push_constant) uniform P { int w, h, left, top, width, bands, cell_h, upper, mul, lift; };
+// tone: a colour by the sum of two samples; ink: alpha by pixel of the cell and letter
+layout(binding = 3) readonly buffer Tab { int luma[256]; int rv[256]; int gu[256]; int gv[256]; int bu[256]; int tone[512]; uint ink[]; };
+layout(push_constant) uniform P { int w, h, left, top, width, bands, cell_w, cell_h, samples; };
 int byte_(float v) { return int(v * 255.0 + 0.5); }
 void main() {
 	ivec2 g = ivec2(gl_GlobalInvocationID.xy);
-	if (g.x >= width || g.y >= 2 * bands) return;
-	int hf = g.y & 1, rows = hf == 0 ? upper : cell_h - upper;
-	int at = ((g.y >> 1) * cell_h + hf * upper) * width + g.x;
+	if (g.x >= width / cell_w * 2 || g.y >= 2 * bands) return;
+	ivec2 hf = g & 1, half_ = ivec2(cell_w, cell_h) / 2;
+	ivec2 from = hf * half_, size = mix(half_, ivec2(cell_w, cell_h) - half_, equal(hf, ivec2(1)));
+	int at = ((g.y >> 1) * cell_h + from.y) * width + (g.x >> 1) * cell_w + from.x;
 	int x = g.x - left, y = 2 * g.y - top;
 	if (x < 0 || x >= w || y < 0 || y + 1 >= h) {
-		for (int d = 0; d < rows; d++) px[at + d * width] = 0;
+		for (int d = 0; d < size.y; d++)
+			for (int e = 0; e < size.x; e++) px[at + d * width + e] = 0;
 		return;
 	}
 	vec2 uv = texelFetch(C, ivec2(x >> 1, y >> 1), 0).rg;
 	int u = byte_(uv.r), v = byte_(uv.g);
+	int ya = byte_(texelFetch(Y, ivec2(x, y), 0).r), yb = byte_(texelFetch(Y, ivec2(x, y + 1), 0).r);
+	if (samples != 0) {
+		int to = width * bands * cell_h + y * w + x;
+		px[to] = uint(ya | u << 8 | v << 16);
+		px[to + w] = uint(yb | u << 8 | v << 16);
+	}
 	ivec3 add = ivec3(rv[v], gu[u] + gv[v], bu[u]) + 32768;
-	ivec3 a = clamp((luma[byte_(texelFetch(Y, ivec2(x, y), 0).r)] + add) >> 16, 0, 255);
-	ivec3 b = clamp((luma[byte_(texelFetch(Y, ivec2(x, y + 1), 0).r)] + add) >> 16, 0, 255);
+	ivec3 a = clamp((luma[ya] + add) >> 16, 0, 255);
+	ivec3 b = clamp((luma[yb] + add) >> 16, 0, 255);
 	const ivec3 k = ivec3(2126, 7152, 722);
 	const float kl = 1.0 / (10000.0 * 255.0);
 	precise float la = float(a.r * k.r + a.g * k.g + a.b * k.b) * kl;
@@ -28,11 +39,13 @@ void main() {
 	precise float s = (la + lb) * 6.0;
 	int letter = min(int(s), 11);
 	bool split = cell_h == 4;
-	for (int d = 0; d < rows; d++) {
+	for (int d = 0; d < size.y; d++) {
 		ivec3 sum = split ? (d == 0 ? a + a : b + b) : a + b;
-		ivec3 c = min(((sum * mul) >> 16) + lift, 255);
-		int i = int(ink[(hf * 8 + d) * 16 + letter]);
-		c = ((c * i + 128) * 257) >> 16;
-		px[at + d * width] = uint(c.b | c.g << 8 | c.r << 16 | i << 24);
+		ivec3 c = ivec3(tone[sum.r], tone[sum.g], tone[sum.b]);
+		for (int e = 0; e < size.x; e++) {
+			int i = int(ink[((from.y + d) * cell_w + from.x + e) * 16 + letter]);
+			ivec3 p = ((c * i + 128) * 257) >> 16;
+			px[at + d * width + e] = uint(p.b | p.g << 8 | p.r << 16 | i << 24);
+		}
 	}
 }
