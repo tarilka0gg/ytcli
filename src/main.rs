@@ -1533,7 +1533,7 @@ impl App {
             self.visible.insert(v.id.clone());
             self.hits.push((y as u16, (y + tile_h).min(bottom) as u16, x as u16, (x + tile_w) as u16, Hit::Video(first + i)));
             let cut = y + tile_h - 1 > bottom;
-            match self.thumbs.render(&v.id, style, tile_w as u16, thumb_h as u16, self.cell, self.config.scale) {
+            match self.thumbs.render(self.visible.len(), &v.id, style, tile_w as u16, thumb_h as u16, self.cell, self.config.scale) {
                 Some(r) => {
                     let (frame, fine) = (&r.0, r.1);
                     if let (Some(layer), Some(tiles)) = (&frame.layer, &mut self.tiles) {
@@ -1657,7 +1657,7 @@ impl App {
             self.visible.insert(v.id.clone());
             self.thumbs.want([v.id.as_str()], true);
             let style = if self.thumb_kitty.is_some() { self.config.style } else { self.config.style.fallback() };
-            if let Some(r) = self.thumbs.render(&v.id, style, w as u16, h as u16, self.cell, self.config.scale) {
+            if let Some(r) = self.thumbs.render(self.visible.len(), &v.id, style, w as u16, h as u16, self.cell, self.config.scale) {
                 let (frame, fine) = (&r.0, r.1);
                 if let (Some(layer), Some(k)) = (&frame.layer, &mut self.thumb_kitty) {
                     let (lc, lr) = if fine { (w as u16, h as u16) } else { (frame.cols, frame.layer_rows) };

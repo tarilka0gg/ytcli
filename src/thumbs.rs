@@ -16,8 +16,9 @@ const KEEP_ON_DISK: Duration = Duration::from_secs(14 * 24 * 3600);
 /// scrolling back. JPEGs reload from the disk cache, pictures redecode in a
 /// millisecond, drawings redraw in a few.
 const JPEG_BUDGET: usize = 6 << 20;
-const DECODED_BUDGET: usize = 8 << 20;
-const RENDERED_BUDGET: usize = 24 << 20;
+const DECODED_BUDGET: usize = 2 << 20;
+/// At least this, and three screens of drawings (see [`Thumbs::render`]).
+const RENDERED_BUDGET: usize = 6 << 20;
 
 /// A cache that forgets its oldest entries past a byte budget.
 struct Budget<K, V> {
@@ -222,8 +223,10 @@ impl Thumbs {
         Some(img)
     }
 
-    /// The picture drawn with underlay for a `cols` x `rows` cell box (cached).
-    pub fn render(&mut self, id: &str, style: Style, cols: u16, rows: u16, cell: (u16, u16), scale: f32) -> Option<Arc<(Frame, bool)>> {
+    /// The picture drawn with underlay for a `cols` x `rows` cell box (cached;
+    /// `shown` pictures are on the screen).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(&mut self, shown: usize, id: &str, style: Style, cols: u16, rows: u16, cell: (u16, u16), scale: f32) -> Option<Arc<(Frame, bool)>> {
         let key = RenderKey {
             id: id.to_string(),
             cols,
@@ -239,6 +242,7 @@ impl Thumbs {
         let r = Arc::new(crate::art(&img, style, cols, rows, cell, scale));
         let layer = r.0.layer.as_ref().map_or(0, |l| l.as_raw().len());
         let n = layer + r.0.cells.len() * std::mem::size_of::<underlay::Cell>();
+        self.rendered.max = self.rendered.max.max(3 * shown * n);
         self.rendered.insert(key, Arc::clone(&r), n);
         Some(r)
     }
