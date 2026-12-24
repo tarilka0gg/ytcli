@@ -1,0 +1,26 @@
+pkgbase = ytcli
+	pkgdesc = Light terminal YouTube player: your feeds through your browser's login, video drawn in the terminal
+	pkgver = 1.1.0
+	pkgrel = 1
+	url = https://github.com/tarilka0gg/ytcli
+	arch = x86_64
+	license = MIT
+	makedepends = cargo
+	makedepends = git
+	makedepends = vulkan-headers
+	depends = alsa-lib
+	depends = ffmpeg
+	depends = gcc-libs
+	depends = glibc
+	depends = vulkan-icd-loader
+	depends = yt-dlp
+	optdepends = deno: lets yt-dlp get all of YouTube's formats
+	optdepends = pipewire-alsa: sound through PipeWire
+	optdepends = vulkan-driver: video drawn by the integrated GPU (yt-gpu)
+	optdepends = intel-media-driver: video decoded by an Intel GPU
+	conflicts = yt
+	options = !lto
+	source = ytcli-1.1.0.tar.gz::https://github.com/tarilka0gg/ytcli/archive/refs/tags/v1.1.0.tar.gz
+	sha256sums = 306444df0416b3d7f9acf866ff6290b9275811b222062a96aadbe5a5fd24439d
+
+pkgname = ytcli

@@ -1,0 +1,29 @@
+# .deb and .rpm from the release binary: packaging/make.sh
+name: ytcli
+arch: amd64
+version: ${VERSION}
+maintainer: tarilka0gg <tarilka0gg@gmail.com>
+description: |
+  Light terminal YouTube player
+  Your feeds through your browser's login, video drawn in the terminal.
+  The command is yt.
+homepage: https://github.com/tarilka0gg/ytcli
+license: MIT
+section: video
+contents:
+  - src: ${YT}
+    dst: /usr/bin/yt
+    expand: true
+    file_info: { mode: 0755 }
+  - src: LICENSE
+    dst: /usr/share/doc/ytcli/copyright
+  - src: README.md
+    dst: /usr/share/doc/ytcli/README.md
+overrides:
+  deb:
+    depends: ["libc6 (>= 2.35)", "libgcc-s1", "libasound2t64 | libasound2", "ffmpeg (>= 7:5.1)"]
+    recommends: [yt-dlp, pipewire-alsa]
+    conflicts: [python3-yt]
+  rpm:
+    depends: ["libasound.so.2()(64bit)", "libgcc_s.so.1()(64bit)", "libc.so.6(GLIBC_2.35)(64bit)", /usr/bin/ffmpeg]
+    recommends: [yt-dlp, deno, pipewire-alsa]

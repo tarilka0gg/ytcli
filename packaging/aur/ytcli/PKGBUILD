@@ -1,0 +1,45 @@
+# Maintainer: tarilka0gg <tarilka0gg@gmail.com>
+pkgname=ytcli
+pkgver=1.1.0
+pkgrel=1
+pkgdesc="Light terminal YouTube player: your feeds through your browser's login, video drawn in the terminal"
+arch=('x86_64')
+url="https://github.com/tarilka0gg/ytcli"
+license=('MIT')
+depends=('alsa-lib' 'ffmpeg' 'gcc-libs' 'glibc' 'vulkan-icd-loader' 'yt-dlp')
+makedepends=('cargo' 'git' 'vulkan-headers')
+optdepends=("deno: lets yt-dlp get all of YouTube's formats"
+            'pipewire-alsa: sound through PipeWire'
+            'vulkan-driver: video drawn by the integrated GPU (yt-gpu)'
+            'intel-media-driver: video decoded by an Intel GPU')
+conflicts=('yt')
+options=('!lto')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('306444df0416b3d7f9acf866ff6290b9275811b222062a96aadbe5a5fd24439d')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+  make -C gpu CFLAGS="$CFLAGS $CPPFLAGS $LDFLAGS"
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  cargo test --frozen --release
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 target/release/yt "$pkgdir/usr/bin/yt"
+  make -C gpu DESTDIR="$pkgdir" PREFIX=/usr install
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

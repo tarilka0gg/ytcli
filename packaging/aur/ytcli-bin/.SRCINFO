@@ -1,0 +1,23 @@
+pkgbase = ytcli-bin
+	pkgdesc = Light terminal YouTube player: your feeds through your browser's login, video drawn in the terminal (release binary)
+	pkgver = 1.1.0
+	pkgrel = 1
+	url = https://github.com/tarilka0gg/ytcli
+	arch = x86_64
+	license = MIT
+	depends = alsa-lib
+	depends = ffmpeg
+	depends = gcc-libs
+	depends = glibc
+	depends = yt-dlp
+	optdepends = deno: lets yt-dlp get all of YouTube's formats
+	optdepends = pipewire-alsa: sound through PipeWire
+	provides = ytcli=1.1.0
+	conflicts = ytcli
+	conflicts = yt
+	options = !strip
+	options = !debug
+	source = https://github.com/tarilka0gg/ytcli/releases/download/v1.1.0/yt-1.1.0-linux-x86_64.tar.xz
+	sha256sums = 5e362c4de250d01d65fdae6b965c029548a91bf9c605370961780154b3bad3f1
+
+pkgname = ytcli-bin

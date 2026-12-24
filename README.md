@@ -45,6 +45,19 @@ Or run `yt-1.1.0-linux-x86_64/yt` from where it is. `yt` uses the tools in the `
 
 Releases after 1.0.0 update themselves: `yt --update` downloads the newest release, checks its checksum, puts it in place of the installed one and brings the bundled `yt-dlp` up to date. Settings stay. A `yt` built from source is only told that a newer release is out.
 
+## Install from a package
+
+These use `ffmpeg` and `yt-dlp` from the package manager. `yt --update` does not update them: Nix and Homebrew do it themselves, for the `.deb` and `.rpm` install the newer file.
+
+| System | |
+|---|---|
+| Debian 12, Ubuntu 24.04 and newer | the `.deb` from the [latest release](https://github.com/tarilka0gg/ytcli/releases/latest): `sudo apt install ./ytcli_1.1.0_amd64.deb` |
+| Fedora | the `.rpm` from there: `sudo dnf install ./ytcli-1.1.0-1.x86_64.rpm` |
+| Nix | `nix run github:tarilka0gg/ytcli` |
+| Homebrew on Linux | `brew tap tarilka0gg/tap && brew trust --formula tarilka0gg/tap/ytcli && brew install tarilka0gg/tap/ytcli` |
+
+The `yt-dlp` of Debian and Ubuntu is often too old for YouTube: see [below](#build-and-install) for a current one. The package files are in [`packaging/`](packaging).
+
 ## Build and install
 
 Linux, with Rust 1.88 or newer, a C compiler, ALSA headers and pkg-config:
