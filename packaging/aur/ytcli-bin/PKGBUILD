@@ -6,7 +6,7 @@ pkgdesc="Light terminal YouTube player: your feeds through your browser's login,
 arch=('x86_64')
 url="https://github.com/tarilka0gg/ytcli"
 license=('MIT')
-depends=('alsa-lib' 'ffmpeg' 'gcc-libs' 'glibc' 'yt-dlp')
+depends=('alsa-lib' 'ffmpeg' 'glibc' 'libgcc' 'yt-dlp')
 optdepends=("deno: lets yt-dlp get all of YouTube's formats"
             'pipewire-alsa: sound through PipeWire')
 provides=("ytcli=$pkgver")

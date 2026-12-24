@@ -47,12 +47,13 @@ Releases after 1.0.0 update themselves: `yt --update` downloads the newest relea
 
 ## Install from a package
 
-These use `ffmpeg` and `yt-dlp` from the package manager. `yt --update` does not update them: Nix and Homebrew do it themselves, for the `.deb` and `.rpm` install the newer file.
+These use `ffmpeg` and `yt-dlp` from the package manager. `yt --update` does not update them: Nix and Homebrew do it themselves, for the others install the newer version the same way.
 
 | System | |
 |---|---|
 | Debian 12, Ubuntu 24.04 and newer | the `.deb` from the [latest release](https://github.com/tarilka0gg/ytcli/releases/latest): `sudo apt install ./ytcli_1.1.0_amd64.deb` |
 | Fedora | the `.rpm` from there: `sudo dnf install ./ytcli-1.1.0-1.x86_64.rpm` |
+| Arch (not in the AUR yet: it takes no new accounts at the moment) | `git clone https://github.com/tarilka0gg/ytcli && cd ytcli/packaging/aur/ytcli-bin && makepkg -si`; `packaging/aur/ytcli` builds it from source, with `yt-gpu` |
 | Nix | `nix run github:tarilka0gg/ytcli` |
 | Homebrew on Linux | `brew tap tarilka0gg/tap && brew trust --formula tarilka0gg/tap/ytcli && brew install tarilka0gg/tap/ytcli` |
 
