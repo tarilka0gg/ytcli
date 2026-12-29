@@ -1,8 +1,8 @@
 class Ytcli < Formula
   desc "Light terminal YouTube player with video drawn in the terminal"
   homepage "https://github.com/tarilka0gg/ytcli"
-  url "https://github.com/tarilka0gg/ytcli/archive/refs/tags/v1.1.0.tar.gz"
-  sha256 "306444df0416b3d7f9acf866ff6290b9275811b222062a96aadbe5a5fd24439d"
+  url "https://github.com/tarilka0gg/ytcli/archive/refs/tags/v1.1.1.tar.gz"
+  sha256 "6682a05ef9fc0c42c287ea5f6bcfa64a70f94ec962f83296fd0b1a418182e8d2"
   license "MIT"
 
   depends_on "pkgconf" => :build

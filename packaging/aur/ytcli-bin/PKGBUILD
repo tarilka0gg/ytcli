@@ -1,6 +1,6 @@
 # Maintainer: tarilka0gg <tarilka0gg@gmail.com>
 pkgname=ytcli-bin
-pkgver=1.1.0
+pkgver=1.1.1
 pkgrel=1
 pkgdesc="Light terminal YouTube player: your feeds through your browser's login, video drawn in the terminal (release binary)"
 arch=('x86_64')
@@ -13,7 +13,7 @@ provides=("ytcli=$pkgver")
 conflicts=('ytcli' 'yt')
 options=('!strip' '!debug')
 source=("$url/releases/download/v$pkgver/yt-$pkgver-linux-x86_64.tar.xz")
-sha256sums=('5e362c4de250d01d65fdae6b965c029548a91bf9c605370961780154b3bad3f1')
+sha256sums=('8fdce54de49d32a1766203b159233e9951dc6cb2ca68e87fbaf42b48f6d09303')
 
 package() {
   cd "yt-$pkgver-linux-x86_64"
