@@ -1202,8 +1202,8 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "underlay"
-version = "0.2.0"
-source = "git+https://github.com/tarilka0gg/underlay?rev=ef342725e1439cb6b8b11ced1838d20d3a67152d#ef342725e1439cb6b8b11ced1838d20d3a67152d"
+version = "0.3.1"
+source = "git+https://github.com/tarilka0gg/underlay?rev=217d82c6a89dba61f3a4cf0d109f594a5bd7b3f2#217d82c6a89dba61f3a4cf0d109f594a5bd7b3f2"
 dependencies = [
  "base64",
  "image",
@@ -1545,7 +1545,7 @@ dependencies = [
 
 [[package]]
 name = "ytcli"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "base64",
  "cpal",
